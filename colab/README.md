@@ -1,7 +1,20 @@
 # Colab runs
 
-Smoke tests on a Colab GPU before moving to the server. Code comes from this repo (cloned by the notebook);
-data and results live on Google Drive under `MyDrive/BRIDGE_colab/`.
+Rehearsal on a Colab GPU before the server: same commands, CUDA path, timing for planning. Code comes from this
+repo (cloned by the notebook); data and results live on Google Drive under `MyDrive/BRIDGE_colab/`.
+The whole frozen-FM pipeline (what runs where, inputs → outputs) is in `docs/science/frozen_fm_pipeline.md`.
+
+**One-time setup for every notebook:** on the Mac `bash colab/pack_inputs.sh`, then upload
+`data/colab/exp003_inputs.zip` to Google Drive → `MyDrive/BRIDGE_colab/exp003_inputs.zip`.
+
+## EXP005 — do frozen FMs detect páramo, bofedales and wetlands by themselves? (current)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mbnarvae/LandClassification_BRIDGE/blob/colab-exp004/colab/exp005_dense_hier.ipynb)
+
+Six frozen encoders, sliding-window features every 120 m (16 encoder passes per image: the GPU step), k-means 64 +
+Ward tree, and per-target scoring (best single group vs the trivial F1) for páramo, flooded páramo (bofedal-like),
+wet páramo and the humedal soil points, with glacier and water as controls. Results → `MyDrive/BRIDGE_colab/exp005/`.
+Config: `experiments/exp005_ec_sites_dense_hier/experiment.yaml`; script: `scripts/exp005_dense_hier_smoke.py`.
 
 ## EXP004 — Antisana + Zhurucay, several foundation models
 

@@ -3,6 +3,19 @@
 Human-readable summary of experiments (manual and autoresearch). Newest first.
 Per-run numbers live in `autoresearch/results.tsv`; keep this file to conclusions and decisions.
 
+## 2026-11-18 — exp005_ec_sites_dense_hier (setup, Colab)
+- Frozen encoders only (no fine-tuning): can they detect páramo, flooded páramo (bofedal-like) and wetlands by
+  themselves? Same sites, HLS inputs and six encoders as EXP004. Pipeline: `docs/science/frozen_fm_pipeline.md`.
+- New features: sliding-window tokens every 4 px (120 m grid, 16 encoder passes; each feature still sees a 480 m
+  window), PCA-64 per model/layer (`bridge_lc.features.dense`). New grouping: k-means 64 + size-weighted Ward
+  tree, scored at every level 2–64 (`bridge_lc.evaluation.hierarchy`). New scoring: best single group per target
+  vs the trivial F1, plus the best *specific* group (≤ 10 % of the area); targets: páramo grassland, flooded páramo,
+  wet páramo, páramo land cover, humedal soil points (vs all covers and vs pajonal only), glacier and water controls.
+- Verified locally: window alignment unit-tested (strides 4/8/16); stride 16 reproduces the EXP004 grid (41 625
+  valid cells); full stride-4 run with TerraMind small on MPS (663 031 cells, 3 min dense, 30 s grouping).
+- Run on Colab: `colab/exp005_dense_hier.ipynb`; `dense_timing.csv` gives km² per GPU-minute for server planning.
+- **Pending:** six-model Colab run; results reviewed (ecohydrology-reviewer) before logging conclusions.
+
 ## 2026-11-18 — exp004_ec_sites_multi_fm (setup, Colab)
 - EXP003 protocol unchanged (same patches, PCA, k, scoring) for six frozen encoders: Prithvi-EO-2.0 300M/600M-TL,
   TerraMind v1 small/base, DOFA base/large (optional: Satlas Swin-B Landsat, SSL4EO-L ResNet-50).
