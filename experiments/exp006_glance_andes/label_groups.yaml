@@ -1,0 +1,109 @@
+# National labels → common semantic groups for EXP006 (written 2026-11-18 from labels_found.csv).
+# Purpose: compare GLanCE classes with national maps without losing the distinctions that matter
+# ecohydrologically: páramo / jalca, puna, wetland / bofedal / peat are NOT merged with pasture or with
+# generic "other herbaceous". Judgement calls are commented; review them before drawing conclusions.
+
+groups:   # key: display name (order = plot order)
+  forest: Forest (montane / cloud)
+  dry_forest: Dry forest / xeric scrub
+  plantation: Forest plantation
+  shrubland: Shrubland / matorral
+  secondary: Secondary vegetation
+  paramo: Páramo / jalca
+  puna: Puna (pajonal / matorral)
+  wetland: Wetland / bofedal / peat
+  herbaceous_other: Other natural herbaceous
+  pasture: Pasture
+  agriculture: Agriculture / mosaics
+  urban: Urban / infrastructure
+  bare: Bare / rock / periglacial
+  snow_ice: Snow / ice
+  water: Water
+
+# Ecuador, MAATE land cover level 2 (all editions). ``stab`` = harmonised class for the stability test:
+# agricultural sub-labels are merged because their split changes between editions (2016: all MOSAICO,
+# 2018: no level 2), and shrub/herbaceous are merged because 2020+ joins them.
+ecu_land_cover:
+  BOSQUE NATIVO: {group: forest, stab: forest}
+  PLANTACION FORESTAL: {group: plantation, stab: plantation}
+  PARAMO: {group: paramo, stab: paramo}
+  VEGETACION ARBUSTIVA: {group: shrubland, stab: shrub_herb}
+  VEGETACION HERBACEA: {group: herbaceous_other, stab: shrub_herb}
+  VEGETACION HERBAEAS: {group: herbaceous_other, stab: shrub_herb}      # typo in 2008–2016 editions
+  VEGETACION ARBUSTIVA Y HERBACEA: {group: shrubland, stab: shrub_herb} # 2020+ (merged class)
+  PASTIZAL: {group: pasture, stab: agriculture}
+  MOSAICO AGROPECUARIO: {group: agriculture, stab: agriculture}
+  TIERRA AGROPECUARIA: {group: agriculture, stab: agriculture}          # 2018: level 1 repeated as level 2
+  CULTIVO ANUAL: {group: agriculture, stab: agriculture}
+  CULTIVO PERMANENTE: {group: agriculture, stab: agriculture}
+  CULTIVO SEMI PERMANENTE: {group: agriculture, stab: agriculture}
+  AREA POBLADA: {group: urban, stab: urban}
+  INFRAESTRUCTURA: {group: urban, stab: urban}
+  AREA SIN COBERTURA VEGETAL: {group: bare, stab: bare}
+  NATURAL: {group: water, stab: water}                                  # water bodies, natural (2000, 2018, 2020)
+  ARTIFICIAL: {group: water, stab: water}
+  ESPEJOS DE AGUA NATURAL: {group: water, stab: water}
+  ESPEJOS DE AGUA ARTIFICIAL: {group: water, stab: water}
+  CUERPO DE AGUA NATURAL: {group: water, stab: water}
+  CUERPO DE AGUA ARTIFICIAL: {group: water, stab: water}
+
+# Colombia, IDEAM CORINE (Colombian adaptation): code prefix → group (longest prefix wins).
+# 321 herbazal is NOT called páramo here: CLC describes cover, the IDEAM ecosystem map says páramo or not.
+col_clc:
+  "1": urban
+  "21": agriculture
+  "22": agriculture
+  "231": pasture
+  "232": pasture
+  "233": pasture
+  "24": agriculture
+  "311": forest
+  "312": forest
+  "313": forest
+  "314": forest
+  "315": plantation
+  "321": herbaceous_other
+  "322": shrubland
+  "323": secondary
+  "331": bare
+  "332": bare
+  "333": bare
+  "334": bare
+  "335": snow_ice
+  "41": wetland
+  "5": water
+  "9": null            # 9.9 nubes = no information
+
+# Ecosystem maps (MAATE, IDEAM, Peru regional): keyword rules, FIRST match wins (order matters).
+ecosystems:
+  - {contains: [NUBES, ISLA], group: null}
+  - {names: [ECOSISTEMA], group: null}                     # Tacna: generic label, no class
+  - {contains: [BOFEDAL, TURBERA, INUNDABLE, LACUSTRE, HUMEDAL, PANTAN], group: wetland}  # incl. flooded Andean forest/shrub
+  - {contains: [GLACIARES Y NIVALES], group: snow_ice}
+  - {contains: [PERIGLACIAR, ROCOSO, AFLORAMIENTO, DESIERTO], group: bare}   # "periglaciar y glaciar" = mostly rock
+  - {contains: [LAGO, LAGUNA, RIO, EMBALSE, CUERPO DE AGUA, ESPEJO], group: water}
+  - {contains: [URBAN, ARTIFICIALIZADO, MINERA, INFRAESTRUCTURA], group: urban}
+  - {contains: [GANADERO], group: pasture}                  # IDEAM "agroecosistema ganadero" = livestock pasture
+  - {contains: [AGRICOLA, AGROECOSISTEMA, TRANSFORMADO, INTERVENIDA, AGROFORESTAL, SILVOPASTUR], group: agriculture}
+  - {contains: [PLANTACION], group: plantation}
+  - {contains: [SECUNDARIA], group: secondary}
+  - {contains: [ESTACIONALMENTE SECO, SEMIDECIDUO, SUBXEROFITIA], group: dry_forest}
+  - {contains: [BOSQUE, PACAL], group: forest}               # incl. "bosque siempreverde del páramo" (Polylepis)
+  - {contains: [PARAMO, JALCA, FRAILEJON], group: paramo}
+  - {contains: [PUNA], group: puna}                          # pajonal de puna húmeda / seca, matorral de puna seca
+  - {contains: [ARBUSTAL, MATORRAL], group: shrubland}
+  - {contains: [HERBAZAL], group: herbaceous_other}
+
+# Which national groups are compatible with each GLanCE level-1 class (for the consistency flag).
+compatible:
+  Water: [water, wetland]
+  Ice/snow: [snow_ice, bare]
+  Developed: [urban]
+  Barren: [bare, snow_ice]
+  Trees: [forest, dry_forest, plantation, secondary]
+  Shrub: [shrubland, secondary, dry_forest, paramo, puna]
+  Herbaceous: [paramo, puna, wetland, herbaceous_other, pasture, agriculture]
+
+# National edition used for the class comparison (land cover): the most detailed edition close to the GLanCE
+# segment ends (most MapBiomas segments end in 2018). ECU 2014 has a real pasture / mosaic split; 2016–2018 do not.
+compare_edition: {ECU: 2014, COL: 2018}
