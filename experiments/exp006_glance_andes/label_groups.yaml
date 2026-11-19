@@ -68,33 +68,56 @@ col_clc:
   "331": bare
   "332": bare
   "333": bare
-  "334": bare
+  "334": null          # zonas quemadas: transient state (usually burned grassland / páramo), not a class
   "335": snow_ice
   "41": wetland
   "5": water
   "9": null            # 9.9 nubes = no information
 
 # Ecosystem maps (MAATE, IDEAM, Peru regional): keyword rules, FIRST match wins (order matters).
+# Keywords match at the START of a word (regex \bKEYWORD): "RIO" matches RIO / RIOS but not
+# TERRITORIO, SUPERIOR or RIPARIO (reviewed 2026-11-18: a plain substring match sent those to water).
+# Structure first, hydrology as a separate flag: flooded forest / shrub stay forest / shrubland and get
+# wet_flag (IGBP 11 wetland is herbaceous; a swamp forest there would get the wrong canopy parameters).
 ecosystems:
   - {contains: [NUBES, ISLA], group: null}
   - {names: [ECOSISTEMA], group: null}                     # Tacna: generic label, no class
-  - {contains: [BOFEDAL, TURBERA, INUNDABLE, LACUSTRE, HUMEDAL, PANTAN], group: wetland}  # incl. flooded Andean forest/shrub
+  - {contains: [BOSQUE INUNDABLE], group: forest}          # + wet_flag
+  - {contains: [ARBUSTAL INUNDABLE], group: shrubland}     # + wet_flag
+  - {contains: [BOFEDAL, TURBERA, HERBAZAL INUNDABLE, LACUSTRE, HUMEDAL, PANTAN], group: wetland}
   - {contains: [GLACIARES Y NIVALES], group: snow_ice}
-  - {contains: [PERIGLACIAR, ROCOSO, AFLORAMIENTO, DESIERTO], group: bare}   # "periglaciar y glaciar" = mostly rock
-  - {contains: [LAGO, LAGUNA, RIO, EMBALSE, CUERPO DE AGUA, ESPEJO], group: water}
+  - {contains: [COMPLEJOS ROCOSOS], group: bare}           # IDEAM unit, definition unverified; never overrides land cover
+  - {contains: [PERIGLACIAR, ROCOSO, AFLORAMIENTO, DESIERTO], group: bare}   # "periglaciar y glaciar": split with a glacier inventory before Noah-MP use
+  - {contains: [LAGO, LAGOS, LAGUNA, RIO, RIOS, EMBALSE, EMBALSES, CUERPO DE AGUA, ESPEJO], group: water}
   - {contains: [URBAN, ARTIFICIALIZADO, MINERA, INFRAESTRUCTURA], group: urban}
   - {contains: [GANADERO], group: pasture}                  # IDEAM "agroecosistema ganadero" = livestock pasture
-  - {contains: [AGRICOLA, AGROECOSISTEMA, TRANSFORMADO, INTERVENIDA, AGROFORESTAL, SILVOPASTUR], group: agriculture}
+  - {contains: [AGRICOLA, AGROECOSISTEMA, TRANSFORMADO, INTERVENIDA, AGROFORESTAL, SILVOPASTUR], group: agriculture}  # anthropic mosaic
   - {contains: [PLANTACION], group: plantation}
+  - {contains: [BOSQUE FRAGMENTADO], group: forest}         # same as CLC 313x
   - {contains: [SECUNDARIA], group: secondary}
   - {contains: [ESTACIONALMENTE SECO, SEMIDECIDUO, SUBXEROFITIA], group: dry_forest}
-  - {contains: [BOSQUE, PACAL], group: forest}               # incl. "bosque siempreverde del páramo" (Polylepis)
+  - {contains: [BOSQUE, PACAL], group: forest}               # incl. Polylepis / quenoal: high-Andean low-stature forest
   - {contains: [PARAMO, JALCA, FRAILEJON], group: paramo}
   - {contains: [PUNA], group: puna}                          # pajonal de puna húmeda / seca, matorral de puna seca
   - {contains: [ARBUSTAL, MATORRAL], group: shrubland}
   - {contains: [HERBAZAL], group: herbaceous_other}
+wet_keywords: [INUNDABLE, BOFEDAL, TURBERA, LACUSTRE, HUMEDAL, PANTAN, RIPARIO]
 
-# Which national groups are compatible with each GLanCE level-1 class (for the consistency flag).
+# When the ecosystem group may replace the land-cover group: only these ecosystem groups, and only where the
+# land-cover group is natural or missing (a páramo polygon over CLC pasture stays pasture, tagged eco_context).
+eco_override_groups: [paramo, puna, wetland, snow_ice, water]
+lc_natural_groups: [herbaceous_other, shrubland, paramo, bare, null]
+
+# Colombia, IDEAM páramo land cover 1:25k (priority páramo complexes): overlays on top of the above.
+col_paramo_25k:
+  wetland_codes: ["41"]           # 411 zonas pantanosas, 412 turberas, 413 vegetación acuática → wetland
+  paramo_codes: ["321", "322"]    # herbazal / arbustal inside a páramo complex → páramo (if land cover is natural)
+
+# Which national groups are compatible with each GLanCE class (consistency flag): level 2 where GLanCE has one,
+# otherwise level 1. "partial" = plausible at 1:100k (mapping units contain the other cover).
+compatible_l2:
+  Grassland: [paramo, puna, wetland, herbaceous_other, pasture]
+  Agriculture: [agriculture, pasture]
 compatible:
   Water: [water, wetland]
   Ice/snow: [snow_ice, bare]
@@ -103,6 +126,12 @@ compatible:
   Trees: [forest, dry_forest, plantation, secondary]
   Shrub: [shrubland, secondary, dry_forest, paramo, puna]
   Herbaceous: [paramo, puna, wetland, herbaceous_other, pasture, agriculture]
+partial:
+  Trees: [agriculture, wetland]
+  Shrub: [wetland, herbaceous_other]
+  Herbaceous: [shrubland, secondary]
+  Grassland: [shrubland, secondary, agriculture]
+  Barren: [herbaceous_other]
 
 # National edition used for the class comparison (land cover): the most detailed edition close to the GLanCE
 # segment ends (most MapBiomas segments end in 2018). ECU 2014 has a real pasture / mosaic split; 2016–2018 do not.

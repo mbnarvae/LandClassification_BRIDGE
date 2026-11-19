@@ -437,11 +437,18 @@ def clc_group(code, rules: dict):
     return None
 
 
+def _kw(label: str, words: list[str]) -> bool:
+    """True if a keyword starts a word in ``label`` (RIO matches RIOS, not TERRITORIO or SUPERIOR)."""
+    import re
+
+    return any(re.search(r"\b" + re.escape(w), label) for w in words)
+
+
 def eco_group(label, rules: list):
     if not isinstance(label, str) or not label:
         return None
     for r in rules:
-        if label in r.get("names", []) or any(w in label for w in r.get("contains", [])):
+        if label in r.get("names", []) or _kw(label, r.get("contains", [])):
             return r["group"]
     return "UNMATCHED"
 
@@ -476,20 +483,36 @@ def national_columns(g, cfg: dict, G: dict):
                 out_cols[f"grp_lc{y}"][sel] = code.map(lambda c: clc_group(c, G["col_clc"]))
     eco_cols = [c for c in ("eco_maate_ecosistemas", "eco_ideam_eco_2024", "eco_per") if c in g]
     eco = pd.Series(index=g.index, dtype=object)
+    eco_label = pd.Series(index=g.index, dtype=object)
     for c in eco_cols:
-        eco = eco.fillna(g[c].map(lambda v: eco_group(v, G["ecosystems"])))
+        eco_label = eco_label.fillna(g[c])
+    eco = eco_label.map(lambda v: eco_group(v, G["ecosystems"]))
     out_cols["grp_eco"] = eco
+    out_cols["wet_flag"] = eco_label.map(lambda v: isinstance(v, str) and _kw(v, G["wet_keywords"]))
     lc_cmp = pd.Series(index=g.index, dtype=object)
     for country, y in G["compare_edition"].items():
         sel = g.country == country
         lc_cmp[sel] = out_cols[f"grp_lc{y}"][sel]
     out_cols["grp_lc"] = lc_cmp
-    # combined national description: a specific natural ecosystem (páramo, puna, wetland, snow, water, bare,
-    # dry forest) from the ecosystem map wins; otherwise the land-cover group; Peru has only ecosystems.
-    specific = {"paramo", "puna", "wetland", "snow_ice", "water", "bare", "dry_forest"}
+    # Combined national description. The ecosystem map replaces land cover only for páramo / puna / wetland /
+    # snow / water AND only where land cover is natural or missing; otherwise it is kept as context.
+    natural = set(G["lc_natural_groups"]) - {None}
+    lc_natural = lc_cmp.isna() | lc_cmp.isin(natural)
+    override = eco.isin(G["eco_override_groups"]) & lc_natural
     comb = lc_cmp.copy()
-    use_eco = eco.isin(specific) | comb.isna()
-    comb[use_eco] = eco[use_eco]
+    comb[override] = eco[override]
+    comb[lc_cmp.isna() & ~override] = eco[lc_cmp.isna() & ~override]  # Peru: ecosystems only
+    out_cols["eco_context"] = eco.where(~override & lc_cmp.notna() & eco.notna())
+    # Colombia páramo land cover 1:25k: peat / swamp → wetland; herbazal / arbustal inside a complex → páramo
+    p25 = G.get("col_paramo_25k")
+    if p25 and "eco_ideam_paramo_cover_25k_codigo" in g:
+        code = g["eco_ideam_paramo_cover_25k_codigo"].astype(str).str.replace(r"\D", "", regex=True)
+        wet = (
+            code.str.startswith(tuple(p25["wetland_codes"])) & g["eco_ideam_paramo_cover_25k_codigo"].notna()
+        )
+        par = code.str.startswith(tuple(p25["paramo_codes"])) & lc_natural
+        comb[par] = "paramo"
+        comb[wet] = "wetland"
     out_cols["grp_nat"] = comb.replace("UNMATCHED", None)
     return pd.DataFrame(out_cols)
 
@@ -604,10 +627,18 @@ def step_compare(cfg: dict) -> None:
     G = load_groups(cfg)
     g = pd.read_parquet(out(cfg, "points_groups.parquet"))
     g = g[~g.Change]
-    comp = G["compatible"]
-    g["consistent"] = [
-        (n in comp.get(c, [])) if isinstance(n, str) else np.nan for c, n in zip(g.l1, g.grp_nat, strict=True)
-    ]
+
+    def agreement(l1, l2, nat):
+        if not isinstance(nat, str):
+            return None
+        key = l2 if l2 in G["compatible_l2"] else l1
+        full = G["compatible_l2"].get(key) or G["compatible"].get(key, [])
+        if nat in full:
+            return "consistent"
+        return "partial" if nat in G["partial"].get(key, []) else "inconsistent"
+
+    g["agreement"] = [agreement(a, b, n) for a, b, n in zip(g.l1, g.l2, g.grp_nat, strict=True)]
+    g["consistent"] = g.agreement.map({"consistent": True, "partial": True, "inconsistent": False})
     g.to_parquet(out(cfg, "points_compare.parquet"))
     tabs = {}
     for country, d in g.groupby("country"):
@@ -627,13 +658,18 @@ def step_compare(cfg: dict) -> None:
         [herb.country, herb.elev_band], herb.grp_nat.fillna("(no map)"), normalize="index"
     ).round(3)
     band.to_csv(out(cfg, "herbaceous_national_share_by_elevation.csv"))
-    cons = g.groupby(["country", "l1"]).consistent.agg(["size", "mean"]).round(3)
+    cons = pd.crosstab([g.country, g.l1, g.l2], g.agreement.fillna("no map"), normalize="index").round(3)
+    cons["n"] = g.groupby(["country", "l1", "l2"]).size()
+    if "eco_per_region" in g:
+        pe = g[(g.country == "PER") & (g.l1 == "Herbaceous")]
+        reg = pd.crosstab(pe.eco_per_region.fillna("(no regional map)"), pe.grp_nat.fillna("(no map)"))
+        reg.to_csv(out(cfg, "peru_herbaceous_by_region.csv"))
     cons.to_csv(out(cfg, "consistency_by_class.csv"))
     unmatched = pd.concat([g.loc[g.grp_eco == "UNMATCHED", c] for c in g if c.startswith("eco_") and c in g])
     with pd.option_context("display.width", 220, "display.max_columns", 30):
         print("GLanCE Herbaceous points: share per national group (rows = country, GLanCE level 2)\n", share)
         print("\nby elevation band\n", band)
-        print("\nConsistency of GLanCE level 1 with the national group (share compatible)\n", cons)
+        print("\nAgreement of GLanCE classes with the national group\n", cons)
         print("\nUnmatched ecosystem labels:", sorted(set(unmatched.dropna()))[:30])
 
 
@@ -900,11 +936,13 @@ def step_figures(cfg: dict) -> None:
     for ax, cn in zip(axes, ("COL", "ECU", "PER"), strict=True):
         d = g[g.country == cn]
         c[c.country == cn].boundary.plot(ax=ax, color=MUTED, lw=0.6)
-        for lab, m, colr, sz in (
-            ("No national map", d.consistent.isna(), NEUTRAL, 1.5),
-            ("Consistent", d.consistent.eq(True), PAL[0], 1.5),
-            ("Inconsistent", d.consistent.eq(False), PAL[1], 3),
+        for lab, key, colr, sz in (
+            ("No national map", None, NEUTRAL, 1.5),
+            ("Consistent", "consistent", PAL[0], 1.5),
+            ("Partial", "partial", PAL[3], 2),
+            ("Inconsistent", "inconsistent", PAL[1], 3),
         ):
+            m = d.agreement.isna() if key is None else d.agreement.eq(key)
             ax.scatter(d.lon[m], d.lat[m], s=sz, color=colr, lw=0, label=f"{lab} ({int(m.sum()):,})")
         ax.set_aspect("equal")
         ax.set_axis_off()
