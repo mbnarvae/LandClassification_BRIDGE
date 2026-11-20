@@ -429,12 +429,27 @@ def step_hmm(cfg: dict) -> None:
         for y in years
     }
     tiles = sorted(p.name for p in (cfg["out"] / "posteriors" / str(years[0])).glob("*.npz"))
+    use_vcf = cfg["run"] == "vcf"
+    if use_vcf:  # Bayes: posterior ∝ RF posterior / training class frequency × prior(class | VCF)
+        pr = np.load(cfg["out"] / "models" / "canopy_prior.npz")
+        vz = np.load(cfg["out"] / "vcf_mean_zone.npz")
+        tb = np.clip(
+            np.digitize(np.nan_to_num(vz["tree"], nan=0), VCF_TREE_BINS) - 1, 0, len(VCF_TREE_BINS) - 2
+        )
+        nb = np.clip(
+            np.digitize(np.nan_to_num(vz["nonveg"], nan=0), VCF_NONVEG_BINS) - 1, 0, len(VCF_NONVEG_BINS) - 2
+        )
     for name in tiles:
         zs = [np.load(cfg["out"] / "posteriors" / str(y) / name) for y in years]
         row, col = zs[0]["row"], zs[0]["col"]
         dec = {}
         for n in NODES:
-            sm = hmm_smooth(np.stack([z[n] for z in zs], 1), stay)  # (P, Y, K)
+            post = np.stack([z[n] for z in zs], 1).astype("float64")  # (P, Y, K)
+            if use_vcf and n == "canopy_ground":
+                prior = pr["prior"][tb[row, col], nb[row, col]]  # (P, K)
+                post = post / pr["train_freq"] * prior[:, None, :]
+                post /= post.sum(2, keepdims=True)
+            sm = hmm_smooth(post, stay)
             dec[n] = sm.argmax(2)
         for t, y in enumerate(years):
             tundra = zs[t]["snow"] >= 2 / 3 * T  # snow ≥ 8 months (LCCS3 tundra)
@@ -460,9 +475,117 @@ def step_hmm(cfg: dict) -> None:
         "compress": "deflate",
     }
     for (lay, y), arr in maps.items():
-        with rasterio.open(odir / f"exp007_{lay}_{y}.tif", "w", **prof) as dst:
+        with rasterio.open(odir / f"{cfg['map_prefix']}_{lay}_{y}.tif", "w", **prof) as dst:
             dst.write(arr, 1)
     print(f"maps for {years} in {odir}")
+
+
+VCF_TREE_BINS = [0, 5, 10, 20, 30, 45, 60, 80, 101]
+VCF_NONVEG_BINS = [0, 10, 30, 60, 90, 101]
+
+
+def vcf_mean_image(ee, cfg: dict):
+    p = cfg["priors"]["canopy_ground"]
+    col = ee.ImageCollection("MODIS/061/MOD44B").filterDate(
+        f"{p['years'][0]}-01-01", f"{p['years'][1] + 1}-01-01"
+    )
+    return col.select(["Percent_Tree_Cover", "Percent_NonVegetated"]).mean()
+
+
+def step_vcf_prior(cfg: dict) -> None:
+    """Canopy / ground-cover prior (paper §2.3): MOD44B multi-year mean at the sites and the zone grid, and
+    P(class | tree-cover bin, non-vegetated bin) estimated from the STEP training labels."""
+    import io
+
+    import numpy as np
+    import pandas as pd
+
+    ee = ee_init(cfg)
+    img = vcf_mean_image(ee, cfg)
+    mdir = cfg["out"] / "models"
+    # sites
+    spath = cfg["out"] / "vcf_mean_sites.parquet"
+    if not spath.exists():
+        g = pd.read_parquet(Path(cfg["training"]["source"]).expanduser())
+        s = g[g.Dataset_Code.isin(cfg["training"]["dataset_codes"])].drop_duplicates("ID")[
+            ["ID", "Lon", "Lat"]
+        ]
+        rows = []
+        for start in range(0, len(s), 2500):
+            ch = s.iloc[start : start + 2500]
+            fc = ee.FeatureCollection(
+                [
+                    ee.Feature(ee.Geometry.Point([float(x), float(y)]), {"ID": int(i)})
+                    for x, y, i in zip(ch.Lon, ch.Lat, ch.ID, strict=True)
+                ]
+            )
+            rows += [
+                f["properties"]
+                for f in img.reduceRegions(fc, ee.Reducer.first(), scale=231.656).getInfo()["features"]
+            ]
+        pd.DataFrame(rows).to_parquet(spath)
+    # zone grid
+    zpath = cfg["out"] / "vcf_mean_zone.npz"
+    if not zpath.exists():
+        zone, x0, y0 = zone_grid(cfg)
+        H, W = zone.shape
+        tree = np.full((H, W), np.nan, "float32")
+        nonveg = np.full((H, W), np.nan, "float32")
+        tile = 512
+        im = img.unmask(-1).toFloat()
+        for i in range(0, H, tile):
+            for j in range(0, W, tile):
+                if not zone[i : i + tile, j : j + tile].any():
+                    continue
+                req = {
+                    "expression": im,
+                    "fileFormat": "NPY",
+                    "grid": {
+                        "dimensions": {"width": tile, "height": tile},
+                        "affineTransform": {
+                            "scaleX": GRID_DEG,
+                            "shearX": 0,
+                            "translateX": x0 + j * GRID_DEG,
+                            "shearY": 0,
+                            "scaleY": -GRID_DEG,
+                            "translateY": y0 - i * GRID_DEG,
+                        },
+                        "crsCode": "EPSG:4326",
+                    },
+                }
+                a = np.load(io.BytesIO(ee.data.computePixels(req)), allow_pickle=False)
+                h, w = min(tile, H - i), min(tile, W - j)
+                tree[i : i + h, j : j + w] = a["Percent_Tree_Cover"][:h, :w]
+                nonveg[i : i + h, j : j + w] = a["Percent_NonVegetated"][:h, :w]
+        tree[tree < 0], nonveg[nonveg < 0] = np.nan, np.nan
+        np.savez_compressed(zpath, tree=tree, nonveg=nonveg)
+    # prior table from the training labels
+    from bridge_lc.data.glance_lccs import NODES
+
+    sy, lab, _ = training_table(cfg)
+    v = pd.read_parquet(spath)
+    d = sy[["ID"]].join(lab["canopy_ground"]).merge(v, on="ID").dropna()
+    classes = NODES["canopy_ground"]
+    tb = np.digitize(d.Percent_Tree_Cover, VCF_TREE_BINS) - 1
+    nb = np.digitize(d.Percent_NonVegetated, VCF_NONVEG_BINS) - 1
+    counts = np.ones((len(VCF_TREE_BINS) - 1, len(VCF_NONVEG_BINS) - 1, len(classes)))  # Laplace +1
+    for t, n, c in zip(tb, nb, d.canopy_ground, strict=True):
+        counts[t, n, classes.index(c)] += 1
+    prior = counts / counts.sum(-1, keepdims=True)
+    prior = np.maximum(prior, cfg["priors"]["minimum_probability"])
+    prior /= prior.sum(-1, keepdims=True)
+    freq = d.canopy_ground.value_counts(normalize=True).reindex(classes).fillna(1e-3).to_numpy()
+    np.savez(mdir / "canopy_prior.npz", prior=prior, train_freq=freq, classes=np.array(classes))
+    print(
+        f"prior table from {len(d)} site-years; tree-cover bins {VCF_TREE_BINS}, "
+        f"non-veg bins {VCF_NONVEG_BINS}"
+    )
+    for t in range(prior.shape[0]):
+        print(
+            f"  tree {VCF_TREE_BINS[t]:>3}–{VCF_TREE_BINS[t + 1]:<3}%:",
+            np.round(prior[t, 1], 2),
+            "(non-veg 10–30 %)",
+        )
 
 
 def step_official(cfg: dict) -> None:
@@ -556,13 +679,13 @@ def step_compare(cfg: dict) -> None:
     import pandas as pd
     import rasterio
 
-    mdir, out = cfg["out"] / "maps", cfg["out"] / "compare"
-    out.mkdir(exist_ok=True)
+    mdir, out = cfg["out"] / "maps", cfg["out"] / "compare" / cfg["run"]
+    out.mkdir(parents=True, exist_ok=True)
     rows, conf_all = [], []
     for y in cfg["years"]:
         for lay in ("LC_Type1", "LC_Prop1", "LC_Prop2", "LC_Prop3"):
             with (
-                rasterio.open(mdir / f"exp007_{lay}_{y}.tif") as a,
+                rasterio.open(mdir / f"{cfg['map_prefix']}_{lay}_{y}.tif") as a,
                 rasterio.open(mdir / f"official_{lay}_{y}.tif") as b,
             ):
                 ours, off = a.read(1), b.read(1)
@@ -598,7 +721,7 @@ def step_compare(cfg: dict) -> None:
     pts = pd.read_parquet(REPO_ROOT / "data/processed/exp006/points_compare.parquet")
     with (
         rasterio.open(mdir / "official_LC_Type1_2018.tif") as b,
-        rasterio.open(mdir / "exp007_LC_Type1_2018.tif") as a,
+        rasterio.open(mdir / f"{cfg['map_prefix']}_LC_Type1_2018.tif") as a,
     ):
         xy = list(
             zip(pts.lon if "lon" in pts else pts.Lon, pts.lat if "lat" in pts else pts.Lat, strict=True)
@@ -626,14 +749,29 @@ def step_compare(cfg: dict) -> None:
             )
 
 
-STEPS = ["training_nbar", "zone_nbar", "features", "train", "predict", "hmm", "official", "compare"]
+STEPS = [
+    "training_nbar",
+    "zone_nbar",
+    "features",
+    "train",
+    "predict",
+    "vcf_prior",
+    "hmm",
+    "official",
+    "compare",
+]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=STEPS)
+    ap.add_argument(
+        "--run", choices=["noprior", "vcf"], default="noprior", help="noprior | vcf (canopy prior)"
+    )
     args = ap.parse_args()
     cfg = load_cfg()
+    cfg["run"] = args.run
+    cfg["map_prefix"] = "exp007" if args.run == "noprior" else f"exp007{args.run}"
     globals()[f"step_{args.step}"](cfg)
 
 

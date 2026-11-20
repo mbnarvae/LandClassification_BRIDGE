@@ -63,7 +63,7 @@ training:
 # ---- Step 3: priors (paper §2.3) ------------------------------------------------------------------------------
 priors:
   land_type: {source: official MCD12Q1 frequencies in moving windows + MOD44W, note: "paper used C5 MCD12Q1"}
-  canopy_ground: {source: MOD44B VCF multi-year mean, note: "paper: C5 VCF 2000–2010 mean"}
+  canopy_ground: {source: MOD44B VCF multi-year mean, years: [2000, 2010], note: "paper: C5 VCF 2000–2010 mean; here C6.1. P(class | tree-cover bin, non-vegetated bin) estimated from the STEP training labels (mapping not given in the paper); partly circular where training density came from VCF"}
   leaf_phenology: {source: RF on MCD12Q1 pixels with WorldClim predictors}
   wetland_annual: {source: class frequencies in 12 km × 12 km windows}
   croplands: {source: not available in Earth Engine catalogue (Ramankutty et al. 2008); see deviations}
