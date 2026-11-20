@@ -66,7 +66,7 @@ ecosystems:
 wetlands:
   ECU: {ramsar: Ecuador/LandCover_Ecosystems/MAATE_humedales_ramsar/geodata/v_hc006_humedal_ramsar_aPolygon.shp,
         soil_points: Ecuador/soil_properties/Consolidado_2025_soil_properties.csv}
-  PER: {bofedal_inventory: Peru/LandCover_Ecosystems/Inventario_bofedales_2023/geodata/t_inv_bofedales_2023.gpkg}
+  PER: {bofedal_inventory: Peru/LandCover_Ecosystems/Inventario_bofedales_2023/geodata/t_inv_bofedales_2023.gpkg}  # INAIGEM 2023, 2nd ed.
   soil_point_radius_m: 500     # GLanCE points within this distance of a soil point are compared with it
   bofedal_max_distance_m: 1000 # distance to the nearest inventoried bofedal is recorded up to this value
 
