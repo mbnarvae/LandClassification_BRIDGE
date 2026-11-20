@@ -321,6 +321,83 @@ def training_table(cfg: dict):
     return sy, lab, names
 
 
+VARIANT_NODES = ["canopy_ground", "land_use_tree"]
+
+
+def relabel_vcf_trees(sy, lab):
+    """Label variant (review 2026-11-20): GLanCE herbaceous / shrub sites with 10–60 % VCF tree cover become
+    open (≥ 30 %) or sparse forest, as the LCCS tree-cover definitions say; agricultural ones become
+    forest / cropland mosaics."""
+    import numpy as np
+
+    l1 = sy.Glance_Class_ID_level1
+    t = sy.vcf_tree
+    sel = (
+        l1.isin([6, 7]).to_numpy() & (lab.land_type == "vegetated").to_numpy() & t.between(10, 60).to_numpy()
+    )
+    lab = lab.copy()
+    lab.loc[sel, "canopy_ground"] = np.where(t[sel] >= 30, "tree_open", "tree_sparse")
+    crop = (sy.Glance_Class_ID_level2 == 12) | sy.Veg_Modifier.fillna("").str.contains("Cropland")
+    lab.loc[sel, "land_use_tree"] = np.where(crop[sel], "forest_cropland_mosaic", "natural_open_forest")
+    print(
+        f"  vcf_trees variant: {int(sel.sum())} herbaceous / shrub site-years relabelled "
+        "as open / sparse forest"
+    )
+    return lab
+
+
+def step_variant(cfg: dict) -> None:
+    """Retrain and re-predict only the canopy / land-use-tree nodes with the vcf_trees labels."""
+    import joblib
+    import numpy as np
+    import pandas as pd
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import GroupKFold
+
+    from bridge_lc.data.glance_lccs import NODES
+
+    sy, lab, names = training_table(cfg)
+    lab = relabel_vcf_trees(sy, lab)
+    vdir = cfg["out"] / "models" / "vcf_trees"
+    vdir.mkdir(parents=True, exist_ok=True)
+    med = pd.read_csv(cfg["out"] / "models" / "feature_medians.csv", index_col=0).iloc[:, 0]
+    blocks = (np.floor(sy.Lon / 10) * 100 + np.floor(sy.Lat / 10)).to_numpy()
+    models = {}
+    for node in VARIANT_NODES:
+        ok = lab[node].notna().to_numpy()
+        X = sy.loc[ok, names].fillna(med).to_numpy("float32")
+        y = lab.loc[ok, node].to_numpy()
+        pred = np.empty_like(y)
+        for tr, te in GroupKFold(5).split(X, y, blocks[ok]):
+            pred[te] = RandomForestClassifier(500, n_jobs=-1, random_state=0).fit(X[tr], y[tr]).predict(X[te])
+        c = pd.crosstab(pd.Series(y, name="reference"), pd.Series(pred, name="predicted"))
+        c.to_csv(vdir / f"cv_confusion_{node}.csv")
+        rec = {k: round(float(c.loc[k].get(k, 0) / c.loc[k].sum()), 3) for k in c.index}
+        print(
+            f"  {node}: n={ok.sum()}, spatial-CV accuracy {(pred == y).mean():.3f}, recall {rec}", flush=True
+        )
+        models[node] = RandomForestClassifier(500, n_jobs=-1, random_state=0).fit(X, y)
+        joblib.dump(models[node], vdir / f"{node}.joblib", compress=3)
+    medv = med.to_numpy("float32")
+    for ydir in sorted((cfg["out"] / "zone_features").iterdir()):
+        odir = cfg["out"] / "posteriors_vcf_trees" / ydir.name
+        odir.mkdir(parents=True, exist_ok=True)
+        for f in sorted(ydir.glob("*.npz")):
+            if (odir / f.name).exists():
+                continue
+            z = np.load(f)
+            X = np.where(np.isnan(z["features"]), medv, z["features"])
+            post = {}
+            for n, m in models.items():
+                p = m.predict_proba(X)
+                full = np.zeros((len(X), len(NODES[n])), "float16")
+                for j, cl in enumerate(m.classes_):
+                    full[:, NODES[n].index(cl)] = p[:, j]
+                post[n] = full
+            np.savez_compressed(odir / f.name, **post)
+        print(f"  predicted {ydir.name}", flush=True)
+
+
 def step_train(cfg: dict) -> None:
     import joblib
     import numpy as np
@@ -439,16 +516,25 @@ def step_hmm(cfg: dict) -> None:
         nb = np.clip(
             np.digitize(np.nan_to_num(vz["nonveg"], nan=0), VCF_NONVEG_BINS) - 1, 0, len(VCF_NONVEG_BINS) - 2
         )
+    min_valid = cfg["hmm"]["min_valid_dates"]
     for name in tiles:
         zs = [np.load(cfg["out"] / "posteriors" / str(y) / name) for y in years]
         row, col = zs[0]["row"], zs[0]["col"]
+        nv = np.stack([np.load(cfg["out"] / "zone_features" / str(y) / name)["n_valid"] for y in years], 1)
+        empty = nv < min_valid  # (P, Y): a year without enough clear NBAR dates carries no information
+        never = empty.all(1)
         dec = {}
         for n in NODES:
             post = np.stack([z[n] for z in zs], 1).astype("float64")  # (P, Y, K)
+            if cfg["run"] == "vcftrees" and n in VARIANT_NODES:
+                post = np.stack(
+                    [np.load(cfg["out"] / "posteriors_vcf_trees" / str(y) / name)[n] for y in years], 1
+                ).astype("float64")
             if use_vcf and n == "canopy_ground":
                 prior = pr["prior"][tb[row, col], nb[row, col]]  # (P, K)
                 post = post / pr["train_freq"] * prior[:, None, :]
                 post /= post.sum(2, keepdims=True)
+            post = np.where(empty[:, :, None], 1.0 / post.shape[2], post)  # uninformative emission
             sm = hmm_smooth(post, stay)
             dec[n] = sm.argmax(2)
         for t, y in enumerate(years):
@@ -460,7 +546,7 @@ def step_hmm(cfg: dict) -> None:
                 ("LC_Prop3", p3),
                 ("LC_Type1", lccs_to_igbp(p1, p2, p3)),
             ):
-                maps[(lay, y)][row, col] = v
+                maps[(lay, y)][row, col] = np.where(never, 255, v)  # no clear data in any year
     odir = cfg["out"] / "maps"
     odir.mkdir(exist_ok=True)
     prof = {
@@ -755,6 +841,7 @@ STEPS = [
     "features",
     "train",
     "predict",
+    "variant",
     "vcf_prior",
     "hmm",
     "official",
@@ -765,9 +852,7 @@ STEPS = [
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=STEPS)
-    ap.add_argument(
-        "--run", choices=["noprior", "vcf"], default="noprior", help="noprior | vcf (canopy prior)"
-    )
+    ap.add_argument("--run", choices=["noprior", "vcf", "vcftrees"], default="noprior", help="run variant")
     args = ap.parse_args()
     cfg = load_cfg()
     cfg["run"] = args.run

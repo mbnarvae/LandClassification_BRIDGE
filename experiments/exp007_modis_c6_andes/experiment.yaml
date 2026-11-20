@@ -71,7 +71,7 @@ priors:
   minimum_probability: 0.05               # Fig. S3 caption
 
 # ---- Step 4: HMM stabilisation (Abercrombie & Friedl 2016) + LCCS → IGBP --------------------------------------
-hmm: {method: forward-backward on annual posteriors, per hierarchy node, stay_probability: 0.95}  # value not given in the paper
+hmm: {method: forward-backward on annual posteriors, per hierarchy node, stay_probability: 0.95, min_valid_dates: 5}  # value not given in the paper
 crosswalk: bridge_lc.data.modis_lc.lccs_to_igbp   # read from MCD12Q1 2018 (47/47 combinations, 100 % of pixels);
                                                   # legends: Tables S1–S4
 
@@ -97,3 +97,10 @@ deviations:   # differences from the paper; extend as they appear
   - "Ground-cover density for herbaceous / shrub sites and missing tree density from MOD44B VCF at the site (GLanCE has none)."
   - "Mosaic classes barely exist in GLanCE (21 forest/cropland, 101 herbaceous/cropland site-years): IGBP 14 under-predicted."
   - "Hard decisions per node after the HMM (argmax), then LCCS → IGBP; no priors in this first run."
+  - "Years with < 5 clear NBAR dates get an uninformative HMM emission; pixels without clear data in any year
+     stay unclassified (paper gap-fills with multi-year splines). 2018: all official-EBF pixels mapped
+     barren / urban by the first run had 0 clear dates."
+  - "Shrub sites without Veg_Density default to shrub_grass_mix; tundra flag (snow ≥ 8 months) never fires
+     (official LCCS3 tundra 3.9 % of the zone; no effect on IGBP)."
+  - "No urban prior (paper: C5 2001 urban mask + annual urban classification): rebuilt urban 3 % vs 0.6 %."
+  - "Cross-validation is global (10° blocks over worldwide STEP sites); no Andes-only accuracy estimate."

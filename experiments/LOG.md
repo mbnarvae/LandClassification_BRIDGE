@@ -3,6 +3,43 @@
 Human-readable summary of experiments (manual and autoresearch). Newest first.
 Per-run numbers live in `autoresearch/results.tsv`; keep this file to conclusions and decisions.
 
+## 2026-11-20 — exp007_modis_c6_andes: MODIS C6 IGBP rebuilt for the Andes ≥ 1500 m (diagnostic)
+- Purpose: understand how MCD12Q1 is built and which patterns / problems it shows in the Andes — not to reach
+  100 % agreement. Method and every deviation from Sulla-Menashe et al. (2019): `experiments/exp007_modis_c6_andes/
+  experiment.yaml`. Reviewed by ecohydrology-reviewer (2026-11-20); its caveats are below.
+- LCCS → IGBP rules (not printed in the paper) read from the official product: 47/47 combinations, 100 % of pixels.
+- Rebuild vs official IGBP 2016–2020: 0.65 pixel agreement (official vs itself: 0.96 year-to-year, 0.92 over 4 years,
+  so the gap is methodological, not noise). Variants: tree-cover prior (partly circular) 0.66; training labels with
+  VCF-defined open / sparse trees 0.64.
+- Patterns:
+  1. Grassland vs savanna in the Andes is mostly a tree-cover threshold effect: with VCF-defined tree classes,
+     savanna goes 0 % → 17 % of the zone (official 11 %) and grassland 48 % → 29 % (official 46 %).
+  2. National pasture → savanna / woody savanna (official 85 %; relabelled rebuild 59 %): hedgerows and forest
+     fragments put 500 m cells at 10–60 % tree cover. Colombia and Ecuador only (Peru has no pasture class).
+  3. Páramo sits on that threshold: 3 % → 46 % savanna depending on the label definition (official 13 %);
+     VCF reports 10–30 % "tree cover" over páramo (shrubs / rosettes / Polylepis — interpretation unverified).
+  4. Puna stays IGBP grassland in every run (62–90 %); 0 % of nationally mapped wetland points fall in IGBP 11
+     in any map. Páramo / puna are not IGBP classes, so this is a legend limitation, not a finding about MODIS.
+  5. Cloud forest is data-starved: correctly classified EBF has a median of 15 of 73 clear NBAR dates per year;
+     every EBF pixel the first run mapped as barren / urban had 0 clear dates (fixed: uninformative HMM years).
+- Caveats (required): national maps are 1:100k models, not truth (Peru's two ecosystem maps agree at ~81 %);
+  shares are of GLanCE points, not area, and the points are not a probability sample (mostly MapBiomas-derived);
+  training labels are a GLanCE → LCCS translation (VCF for missing cover fractions), CV is global; per-class
+  recall is low for sparse trees (4 %), open trees (19 %), herbaceous wetland (17 %), snow (2/27); no urban prior
+  (rebuilt urban 3 % vs 0.6 %); 500 m cells are larger than most bofedales and Polylepis patches (bofedales: own
+  experiment later). The rebuilt map is a diagnostic, not fit for use.
+- For the FM / fine-tuning experiments: (a) do not inherit IGBP grassland / savanna as labels in the Andes;
+  (b) tree-cover thresholds split páramo and pasture arbitrarily — prefer national ecosystem labels;
+  (c) single-year optical features fail on cloud-forest slopes (multi-year composites or SAR).
+
+## 2026-11-20 — exp006_glance_andes: fixes after ecohydrology review
+- Override precedence table (coarse ecosystem polygons never overwrite more specific land cover), structure kept
+  in `grp_struct`, 'Áreas de no bosque amazónico' → own group, Polylepis / quenoal flag, Grassland-only tables.
+- Peru GLanCE Grassland by elevation (points, not area): below ~3000 m mostly matorral (26–46 %), agriculture
+  (9–32 %) and deforested Amazon land (14–47 %); 3500–4000 m: 45 % puna, 16 % páramo / jalca; above 4000 m
+  80–87 % puna. Ecuador GLanCE Grassland above 3000 m: 85–98 % páramo. GLanCE grassland is a structural class:
+  it carries no ecosystem / hydrological information (not an error of GLanCE).
+
 ## 2026-11-19 — exp006_glance_andes: Peru national layers added
 - New Peru data filed in `Organized_Database/Peru/LandCover_Ecosystems/`: MINAM national ecosystem map 2018
   (R.M. 440-2018), Mapa Nacional de Cobertura Vegetal 2015, national bofedal inventory 2023 (INAIGEM, 2nd ed.;
