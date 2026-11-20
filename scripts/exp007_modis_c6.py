@@ -202,7 +202,431 @@ def step_zone_nbar(cfg: dict, workers: int = 6) -> None:
                     print(f"  {year}: {done}/{len(todo)} tiles, {time.time() - t0:.0f} s", flush=True)
 
 
-STEPS = ["training_nbar", "zone_nbar"]
+def reflectance(nbar, qa=None):
+    """int16 NBAR (…, 7) → reflectance with NaN where fill (−32768 / 32767) or QA > 1 (no valid inversion)."""
+    import numpy as np
+
+    r = nbar.astype("float32")
+    bad = (nbar == -32768) | (nbar == 32767)
+    if qa is not None:
+        bad |= qa > 1
+    r[bad] = np.nan
+    return r * 1e-4
+
+
+def step_features(cfg: dict) -> None:
+    """67 annual features (Table S5 + §2.1) for the training sites and every zone pixel and year."""
+    import glob
+
+    import numpy as np
+    import pandas as pd
+
+    from bridge_lc.features.modis_c6 import annual_features, feature_names
+
+    nb = cfg["nbar"]
+    kw = {"lam": nb["whittaker_lambda"], "snow_ndsi": nb["snow_ndsi"], "snow_free_min": nb["snow_free_min"]}
+    names = feature_names()
+    # training sites
+    tpath = cfg["out"] / "training_features.parquet"
+    if not tpath.exists():
+        parts = []
+        for ydir in sorted((cfg["out"] / "training_nbar").iterdir()):
+            d = pd.concat([pd.read_parquet(f) for f in sorted(ydir.glob("*.parquet"))], ignore_index=True)
+            dates = sorted({c[:10] for c in d.columns if c != "ID"})
+            nbar = np.stack(
+                [d[[f"{t}_Nadir_Reflectance_Band{b}" for t in dates]].to_numpy(float) for b in range(1, 8)],
+                -1,
+            )
+            qa = np.stack(
+                [
+                    d[[f"{t}_BRDF_Albedo_Band_Mandatory_Quality_Band{b}" for t in dates]].to_numpy(float)
+                    for b in range(1, 8)
+                ],
+                -1,
+            )
+            r = nbar * 1e-4
+            r[np.isnan(nbar) | (qa > 1)] = np.nan
+            f = pd.DataFrame(annual_features(r, **kw), columns=names)
+            f.insert(0, "n_valid", (~np.isnan(r[..., 1])).sum(1))
+            f.insert(0, "year", int(ydir.name))
+            f.insert(0, "ID", d.ID.to_numpy())
+            parts.append(f)
+            print(f"  training {ydir.name}: {len(f)} sites", flush=True)
+        pd.concat(parts, ignore_index=True).to_parquet(tpath)
+    # zone pixels, per year and tile
+    for ydir in sorted((cfg["out"] / "zone_nbar").iterdir()):
+        odir = cfg["out"] / "zone_features" / ydir.name
+        odir.mkdir(parents=True, exist_ok=True)
+        files = [f for f in sorted(glob.glob(str(ydir / "*.npz"))) if not (odir / Path(f).name).exists()]
+        t0 = time.time()
+        for n, f in enumerate(files, 1):
+            z = np.load(f)
+            r = reflectance(z["nbar"])
+            np.savez_compressed(
+                odir / Path(f).name,
+                row=z["row"],
+                col=z["col"],
+                features=annual_features(r, **kw).astype("float32"),
+                n_valid=(~np.isnan(r[..., 1])).sum(1).astype("int16"),
+            )
+            if n % 50 == 0 or n == len(files):
+                print(f"  zone {ydir.name}: {n}/{len(files)} tiles, {time.time() - t0:.0f} s", flush=True)
+
+
+def training_table(cfg: dict):
+    """STEP site-years (no change) 2016–2020 with 3-year mean features and node labels."""
+    import pandas as pd
+
+    from bridge_lc.data.glance_lccs import NODES, node_labels
+    from bridge_lc.features.modis_c6 import feature_names
+
+    names = feature_names()
+    tr, k = cfg["training"], cfg["nbar"]["training_years_mean"]
+    g = pd.read_parquet(Path(tr["source"]).expanduser())
+    s = g[g.Dataset_Code.isin(tr["dataset_codes"])]
+    f = pd.read_parquet(cfg["out"] / "training_features.parquet")
+    v = pd.read_parquet(cfg["out"] / "training_vcf.parquet").rename(
+        columns={"Percent_Tree_Cover": "vcf_tree", "Percent_NonVegetated": "vcf_nonveg"}
+    )
+    parts = []
+    for Y in cfg["years"]:
+        seg = s[(s.Start_Year <= Y) & (s.End_Year >= Y) & (~s.Change | (s.Segment_Type == 0))]
+        seg = seg.drop_duplicates("ID").assign(year=Y)
+        fm = f[f.year.between(Y - k + 1, Y)].groupby("ID")[names].mean().reset_index()  # paper §2.2
+        parts.append(seg.merge(fm, on="ID"))
+    sy = pd.concat(parts, ignore_index=True).merge(
+        v[["ID", "year", "vcf_tree", "vcf_nonveg"]], on=["ID", "year"], how="left"
+    )
+    lab = pd.DataFrame(
+        [
+            node_labels(
+                {
+                    "L1": r.Glance_Class_ID_level1,
+                    "L2": r.Glance_Class_ID_level2,
+                    "Leaf_Type": r.Leaf_Type,
+                    "Veg_Density": r.Veg_Density,
+                    "Veg_Modifier": r.Veg_Modifier,
+                    "vcf_tree": r.vcf_tree,
+                    "vcf_nonveg": r.vcf_nonveg,
+                }
+            )
+            for r in sy.itertuples()
+        ],
+        index=sy.index,
+    )
+    # each node only on the sites of its parent class (paper §2.2: "only sites with attributes relevant")
+    lab.loc[lab.canopy_ground != "groundcover_dense", "ground_dense"] = None
+    lab.loc[lab.canopy_ground != "groundcover_sparse", "ground_sparse"] = None
+    lab.loc[lab.land_type != "vegetated", [n for n in NODES if n not in ("land_type", "urban")]] = None
+    return sy, lab, names
+
+
+def step_train(cfg: dict) -> None:
+    import joblib
+    import numpy as np
+    import pandas as pd
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import GroupKFold
+
+    from bridge_lc.data.glance_lccs import NODES
+
+    sy, lab, names = training_table(cfg)
+    med = sy[names].median()
+    mdir = cfg["out"] / "models"
+    mdir.mkdir(exist_ok=True)
+    med.to_csv(mdir / "feature_medians.csv")
+    blocks = (np.floor(sy.Lon / 10) * 100 + np.floor(sy.Lat / 10)).to_numpy()  # 10° spatial blocks
+    n_trees = cfg["random_forest"]["n_estimators"]
+    rows = []
+    for node in NODES:
+        ok = lab[node].notna().to_numpy()
+        X = sy.loc[ok, names].fillna(med).to_numpy("float32")
+        y = lab.loc[ok, node].to_numpy()
+        pred = np.empty_like(y)
+        for tr, te in GroupKFold(5).split(X, y, blocks[ok]):
+            m = RandomForestClassifier(n_trees, n_jobs=-1, random_state=0).fit(X[tr], y[tr])
+            pred[te] = m.predict(X[te])
+        acc = float((pred == y).mean())
+        per = pd.crosstab(pd.Series(y, name="reference"), pd.Series(pred, name="predicted"))
+        per.to_csv(mdir / f"cv_confusion_{node}.csv")
+        m = RandomForestClassifier(n_trees, n_jobs=-1, random_state=0).fit(X, y)
+        joblib.dump(m, mdir / f"{node}.joblib", compress=3)
+        rows.append(
+            {"node": node, "n": int(ok.sum()), "classes": len(set(y)), "spatial_cv_accuracy": round(acc, 3)}
+        )
+        print(f"  {node:16s} n={ok.sum():6d} spatial-CV accuracy {acc:.3f}", flush=True)
+    pd.DataFrame(rows).to_csv(cfg["out"] / "cv_accuracy.csv", index=False)
+
+
+def step_predict(cfg: dict) -> None:
+    """Posterior probabilities per node, zone pixel and year → posteriors/<year>/tile.npz (float16)."""
+    import joblib
+    import numpy as np
+    import pandas as pd
+
+    from bridge_lc.data.glance_lccs import NODES
+
+    mdir = cfg["out"] / "models"
+    med = pd.read_csv(mdir / "feature_medians.csv", index_col=0).iloc[:, 0].to_numpy("float32")
+    models = {n: joblib.load(mdir / f"{n}.joblib") for n in NODES}
+    for ydir in sorted((cfg["out"] / "zone_features").iterdir()):
+        odir = cfg["out"] / "posteriors" / ydir.name
+        odir.mkdir(parents=True, exist_ok=True)
+        files = [f for f in sorted(ydir.glob("*.npz")) if not (odir / f.name).exists()]
+        t0 = time.time()
+        for i, f in enumerate(files, 1):
+            z = np.load(f)
+            X = np.where(np.isnan(z["features"]), med, z["features"])
+            post = {}
+            for n, m in models.items():
+                p = m.predict_proba(X)
+                full = np.zeros((len(X), len(NODES[n])), "float16")  # columns in NODES order
+                for j, c in enumerate(m.classes_):
+                    full[:, NODES[n].index(c)] = p[:, j]
+                post[n] = full
+            np.savez_compressed(odir / f.name, row=z["row"], col=z["col"], snow=z["features"][:, -1], **post)
+            if i % 50 == 0 or i == len(files):
+                print(f"  {ydir.name}: {i}/{len(files)} tiles, {time.time() - t0:.0f} s", flush=True)
+
+
+def hmm_smooth(post, stay: float):
+    """Forward–backward over years: post (P, Y, K) class posteriors as emissions → smoothed (P, Y, K)."""
+    import numpy as np
+
+    P, Y, K = post.shape
+    A = np.full((K, K), (1 - stay) / max(K - 1, 1))
+    np.fill_diagonal(A, stay)
+    e = np.clip(post.astype("float64"), 1e-6, None)
+    fwd = np.empty_like(e)
+    bwd = np.ones_like(e)
+    fwd[:, 0] = e[:, 0] / e[:, 0].sum(1, keepdims=True)
+    for t in range(1, Y):
+        f = (fwd[:, t - 1] @ A) * e[:, t]
+        fwd[:, t] = f / f.sum(1, keepdims=True)
+    for t in range(Y - 2, -1, -1):
+        b = (bwd[:, t + 1] * e[:, t + 1]) @ A.T
+        bwd[:, t] = b / b.sum(1, keepdims=True)
+    s = fwd * bwd
+    return s / s.sum(2, keepdims=True)
+
+
+def step_hmm(cfg: dict) -> None:
+    """HMM per node over the years; node decisions → LCCS1/2/3 → IGBP GeoTIFFs per year (1/240° grid)."""
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from bridge_lc.data.glance_lccs import NODES, combine_lccs_arrays
+    from bridge_lc.data.modis_lc import lccs_to_igbp
+
+    zone, x0, y0 = zone_grid(cfg)
+    years = [int(y) for y in sorted(p.name for p in (cfg["out"] / "posteriors").iterdir())]
+    stay = cfg["hmm"]["stay_probability"]
+    T = len(sample_doys(cfg["nbar"]["step_days"]))
+    maps = {
+        (lay, y): np.full(zone.shape, 255, np.uint8)
+        for lay in ("LC_Type1", "LC_Prop1", "LC_Prop2", "LC_Prop3")
+        for y in years
+    }
+    tiles = sorted(p.name for p in (cfg["out"] / "posteriors" / str(years[0])).glob("*.npz"))
+    for name in tiles:
+        zs = [np.load(cfg["out"] / "posteriors" / str(y) / name) for y in years]
+        row, col = zs[0]["row"], zs[0]["col"]
+        dec = {}
+        for n in NODES:
+            sm = hmm_smooth(np.stack([z[n] for z in zs], 1), stay)  # (P, Y, K)
+            dec[n] = sm.argmax(2)
+        for t, y in enumerate(years):
+            tundra = zs[t]["snow"] >= 2 / 3 * T  # snow ≥ 8 months (LCCS3 tundra)
+            p1, p2, p3 = combine_lccs_arrays({n: dec[n][:, t] for n in NODES}, tundra)
+            for lay, v in (
+                ("LC_Prop1", p1),
+                ("LC_Prop2", p2),
+                ("LC_Prop3", p3),
+                ("LC_Type1", lccs_to_igbp(p1, p2, p3)),
+            ):
+                maps[(lay, y)][row, col] = v
+    odir = cfg["out"] / "maps"
+    odir.mkdir(exist_ok=True)
+    prof = {
+        "driver": "GTiff",
+        "dtype": "uint8",
+        "count": 1,
+        "height": zone.shape[0],
+        "width": zone.shape[1],
+        "crs": "EPSG:4326",
+        "transform": from_origin(x0, y0, GRID_DEG, GRID_DEG),
+        "nodata": 255,
+        "compress": "deflate",
+    }
+    for (lay, y), arr in maps.items():
+        with rasterio.open(odir / f"exp007_{lay}_{y}.tif", "w", **prof) as dst:
+            dst.write(arr, 1)
+    print(f"maps for {years} in {odir}")
+
+
+def step_official(cfg: dict) -> None:
+    """Official MCD12Q1 (C6.1) LC_Type1 + LC_Prop1–3 per year, same 1/240° grid → maps/official_*.tif."""
+    import io
+
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+
+    ee = ee_init(cfg)
+    zone, x0, y0 = zone_grid(cfg)
+    H, W = zone.shape
+    layers = ["LC_Type1", "LC_Prop1", "LC_Prop2", "LC_Prop3"]
+    odir = cfg["out"] / "maps"
+    odir.mkdir(exist_ok=True)
+    tile = 512
+    for y in cfg["years"]:
+        if all((odir / f"official_{lay}_{y}.tif").exists() for lay in layers):
+            continue
+        img = (
+            ee.ImageCollection(cfg["compare"]["official"]).filterDate(f"{y}-01-01", f"{y + 1}-01-01").first()
+        )
+        img = img.select(layers).unmask(255).toUint8()
+        out = {lay: np.full((H, W), 255, np.uint8) for lay in layers}
+        for i in range(0, H, tile):
+            for j in range(0, W, tile):
+                if not zone[i : i + tile, j : j + tile].any():
+                    continue
+                req = {
+                    "expression": img,
+                    "fileFormat": "NPY",
+                    "grid": {
+                        "dimensions": {"width": tile, "height": tile},
+                        "affineTransform": {
+                            "scaleX": GRID_DEG,
+                            "shearX": 0,
+                            "translateX": x0 + j * GRID_DEG,
+                            "shearY": 0,
+                            "scaleY": -GRID_DEG,
+                            "translateY": y0 - i * GRID_DEG,
+                        },
+                        "crsCode": "EPSG:4326",
+                    },
+                }
+                arr = np.load(io.BytesIO(ee.data.computePixels(req)), allow_pickle=False)
+                h, w = min(tile, H - i), min(tile, W - j)
+                m = zone[i : i + h, j : j + w]
+                for lay in layers:
+                    out[lay][i : i + h, j : j + w][m] = arr[lay][:h, :w][m]
+        prof = {
+            "driver": "GTiff",
+            "dtype": "uint8",
+            "count": 1,
+            "height": H,
+            "width": W,
+            "crs": "EPSG:4326",
+            "transform": from_origin(x0, y0, GRID_DEG, GRID_DEG),
+            "nodata": 255,
+            "compress": "deflate",
+        }
+        for lay in layers:
+            with rasterio.open(odir / f"official_{lay}_{y}.tif", "w", **prof) as dst:
+                dst.write(out[lay], 1)
+        print(f"  official {y} done", flush=True)
+
+
+IGBP_NAMES = {
+    1: "ENF",
+    2: "EBF",
+    3: "DNF",
+    4: "DBF",
+    5: "Mixed forest",
+    6: "Closed shrub",
+    7: "Open shrub",
+    8: "Woody savanna",
+    9: "Savanna",
+    10: "Grassland",
+    11: "Perm. wetland",
+    12: "Cropland",
+    13: "Urban",
+    14: "Crop/natural mosaic",
+    15: "Snow/ice",
+    16: "Barren",
+    17: "Water",
+}
+
+
+def step_compare(cfg: dict) -> None:
+    """Rebuilt vs official MCD12Q1 (pixels), and both vs the national maps at the EXP006 GLanCE points."""
+    import pandas as pd
+    import rasterio
+
+    mdir, out = cfg["out"] / "maps", cfg["out"] / "compare"
+    out.mkdir(exist_ok=True)
+    rows, conf_all = [], []
+    for y in cfg["years"]:
+        for lay in ("LC_Type1", "LC_Prop1", "LC_Prop2", "LC_Prop3"):
+            with (
+                rasterio.open(mdir / f"exp007_{lay}_{y}.tif") as a,
+                rasterio.open(mdir / f"official_{lay}_{y}.tif") as b,
+            ):
+                ours, off = a.read(1), b.read(1)
+            ok = (ours != 255) & (off != 255)
+            rows.append(
+                {
+                    "year": y,
+                    "layer": lay,
+                    "pixels": int(ok.sum()),
+                    "agreement": float((ours[ok] == off[ok]).mean()),
+                }
+            )
+            if lay == "LC_Type1":
+                c = pd.crosstab(pd.Series(off[ok], name="official"), pd.Series(ours[ok], name="rebuilt"))
+                conf_all.append(c)
+                if y == 2018:
+                    c.rename(index=IGBP_NAMES, columns=IGBP_NAMES).to_csv(out / "igbp_confusion_2018.csv")
+                    area = (
+                        pd.DataFrame(
+                            {
+                                "official_%": pd.Series(off[ok]).value_counts(normalize=True) * 100,
+                                "rebuilt_%": pd.Series(ours[ok]).value_counts(normalize=True) * 100,
+                            }
+                        )
+                        .fillna(0)
+                        .round(2)
+                    )
+                    area.index = area.index.map(IGBP_NAMES)
+                    area.sort_values("official_%", ascending=False).to_csv(out / "igbp_area_2018.csv")
+    agr = pd.DataFrame(rows)
+    agr.to_csv(out / "agreement_by_year.csv", index=False)
+    # at the EXP006 GLanCE points (no-change, zone): national group vs official vs rebuilt IGBP (2018)
+    pts = pd.read_parquet(REPO_ROOT / "data/processed/exp006/points_compare.parquet")
+    with (
+        rasterio.open(mdir / "official_LC_Type1_2018.tif") as b,
+        rasterio.open(mdir / "exp007_LC_Type1_2018.tif") as a,
+    ):
+        xy = list(
+            zip(pts.lon if "lon" in pts else pts.Lon, pts.lat if "lat" in pts else pts.Lat, strict=True)
+        )
+        pts["igbp_official"] = [v[0] for v in b.sample(xy)]
+        pts["igbp_rebuilt"] = [v[0] for v in a.sample(xy)]
+    pts = pts[(pts.igbp_official != 255)]
+    for src in ("igbp_official", "igbp_rebuilt"):
+        t = (
+            pd.crosstab(pts.grp_nat.fillna("(no map)"), pts[src].map(IGBP_NAMES), normalize="index")
+            .mul(100)
+            .round(1)
+        )
+        t.to_csv(out / f"national_group_vs_{src}_2018.csv")
+    pts[["country", "elev_m", "l1", "l2", "grp_nat", "igbp_official", "igbp_rebuilt"]].to_parquet(
+        out / "points_igbp_2018.parquet"
+    )
+    with pd.option_context("display.width", 220, "display.max_columns", 30):
+        print(agr.pivot(index="layer", columns="year", values="agreement").round(3))
+        print("\nIGBP area 2018 (% of zone)\n", pd.read_csv(out / "igbp_area_2018.csv", index_col=0))
+        for src in ("igbp_official", "igbp_rebuilt"):
+            print(
+                f"\nNational group → {src} (row %, GLanCE points 2018)\n",
+                pd.read_csv(out / f"national_group_vs_{src}_2018.csv", index_col=0),
+            )
+
+
+STEPS = ["training_nbar", "zone_nbar", "features", "train", "predict", "hmm", "official", "compare"]
 
 
 def main() -> None:

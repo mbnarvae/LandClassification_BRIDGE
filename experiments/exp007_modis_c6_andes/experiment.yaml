@@ -25,6 +25,10 @@ nbar:
   percentiles: [10, 33, 50, 67, 90]        # + standard deviation → 11 × 6 = 66 features
   snow_count: true                         # number of snow-flagged days → feature 67
   snow_free_min: 10                        # percentiles from snow-free values if > 10 of them, else all values
+  whittaker_lambda: 1.0                    # smoothing strength, chosen 2026-11-20: lowest RMSE on hidden EVI2 values
+                                           # (2,000 STEP sites, 2018; 0.0081 at λ=0.5–1 vs 0.0117 at λ=200)
+  snow_ndsi: 0.4                           # snow flag on the smoothed data (paper: threshold not given)
+  qa_max: 1                                # mandatory QA 0 (full inversion) and 1 (magnitude inversion) kept
   training_years_mean: 3                   # training: mean of the current and two preceding years (paper §2.2)
 
 # ---- Step 2: Random forests per node of the hierarchy (paper Fig. 2) -----------------------------------------
@@ -67,7 +71,7 @@ priors:
   minimum_probability: 0.05               # Fig. S3 caption
 
 # ---- Step 4: HMM stabilisation (Abercrombie & Friedl 2016) + LCCS → IGBP --------------------------------------
-hmm: {method: forward-backward on annual posteriors, per hierarchy node}
+hmm: {method: forward-backward on annual posteriors, per hierarchy node, stay_probability: 0.95}  # value not given in the paper
 crosswalk: bridge_lc.data.modis_lc.lccs_to_igbp   # read from MCD12Q1 2018 (47/47 combinations, 100 % of pixels);
                                                   # legends: Tables S1–S4
 
@@ -86,3 +90,10 @@ deviations:   # differences from the paper; extend as they appear
      equivalents; priors for croplands / urban to be decided."
   - "LCCS → IGBP rules: not printed in the paper; read from the official product (reproduce 100 % of 2018 zone pixels)."
   - "Random forest: scikit-learn instead of R randomForest."
+  - "Smoothing: Whittaker smoother (λ = 1) after linear gap fill instead of the paper's penalised smoothing spline."
+  - "Snow flag: NDSI > 0.4 on the smoothed series (threshold not given in the paper)."
+  - "Grid: EPSG:4326 at 1/240° via Earth Engine resampling instead of the native MODIS sinusoidal grid."
+  - "HMM: fixed transition matrix (stay probability 0.95, uniform otherwise) over 2016–2020 only."
+  - "Ground-cover density for herbaceous / shrub sites and missing tree density from MOD44B VCF at the site (GLanCE has none)."
+  - "Mosaic classes barely exist in GLanCE (21 forest/cropland, 101 herbaceous/cropland site-years): IGBP 14 under-predicted."
+  - "Hard decisions per node after the HMM (argmax), then LCCS → IGBP; no priors in this first run."
