@@ -852,9 +852,12 @@ STEPS = [
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step", choices=STEPS)
+    ap.add_argument("--years", help="comma-separated years overriding the config (e.g. official maps)")
     ap.add_argument("--run", choices=["noprior", "vcf", "vcftrees"], default="noprior", help="run variant")
     args = ap.parse_args()
     cfg = load_cfg()
+    if args.years:
+        cfg["years"] = [int(y) for y in args.years.split(",")]
     cfg["run"] = args.run
     cfg["map_prefix"] = "exp007" if args.run == "noprior" else f"exp007{args.run}"
     globals()[f"step_{args.step}"](cfg)

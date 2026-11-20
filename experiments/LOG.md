@@ -3,6 +3,16 @@
 Human-readable summary of experiments (manual and autoresearch). Newest first.
 Per-run numbers live in `autoresearch/results.tsv`; keep this file to conclusions and decisions.
 
+## 2026-11-21 — exp008_reference_patterns: paper figures and tables (diagnostic)
+- Every source on its own (no overrides between maps), national maps compared with MCD12Q1 of the same year
+  (2001–2025 downloaded as needed), wetlands by polygon area; adds the Noah-MP static land-cover products
+  (WPS MODIS 15″/30″, LIS IGBP-NCEP, LIS UMD, USGS). Findings, captions and caveats:
+  `experiments/exp008_reference_patterns/FINDINGS.md`; figures / tables exported to the paper repo (exp008).
+- Headlines: Colombia's páramo belt has almost no training points (14 GLanCE points at 4000–4500 m); 51 % of
+  Peru's bofedal area is in polygons smaller than one MODIS pixel and ≤ 0.1 % of it is "wetland" in any gridded
+  product; the WRF/Noah-MP default land use puts 54–62 % of national pasture points in forest; MODIS herbaceous
+  'no change' points keep one class only 45–75 % of the time.
+
 ## 2026-11-20 — exp007_modis_c6_andes: MODIS C6 IGBP rebuilt for the Andes ≥ 1500 m (diagnostic)
 - Purpose: understand how MCD12Q1 is built and which patterns / problems it shows in the Andes — not to reach
   100 % agreement. Method and every deviation from Sulla-Menashe et al. (2019): `experiments/exp007_modis_c6_andes/
