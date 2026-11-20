@@ -14,6 +14,7 @@ groups:   # key: display name (order = plot order)
   wetland: Wetland / bofedal / peat
   herbaceous_other: Other natural herbaceous
   pasture: Pasture
+  deforested_amazon: Deforested (Amazon side, Peru)
   agriculture: Agriculture / mosaics
   urban: Urban / infrastructure
   bare: Bare / rock / periglacial
@@ -113,7 +114,7 @@ wet_keywords: [INUNDABLE, BOFEDAL, TURBERA, LACUSTRE, HUMEDAL, PANTAN, RIPARIO, 
 # In this map páramo and jalca are their own classes, so "Pajonal andino" is the remaining high-Andean
 # grassland, i.e. puna (judgement call; review for the northern Andes).
 per_land_cover:
-  - {contains: [AREAS DE NO BOSQUE], group: agriculture}     # "áreas de no bosque amazónico": deforested / anthropic
+  - {contains: [AREAS DE NO BOSQUE], group: deforested_amazon}  # eastern-slope deforested land: pasture, purma, crops (review 2026-11-20)
   - {contains: [HERBAZAL HIDROFITICO], group: wetland}
   - {contains: [PAJONAL ANDINO], group: puna}
   - {contains: [AREA ALTOANDINA], group: bare}               # "con escasa y sin vegetación"
@@ -131,7 +132,19 @@ per_bofedal_overlay: true
 
 # When the ecosystem group may replace the land-cover group: only these ecosystem groups, and only where the
 # land-cover group is natural or missing (a páramo polygon over CLC pasture stays pasture, tagged eco_context).
-eco_override_groups: [paramo, puna, wetland, snow_ice, water]
+eco_override_groups: [paramo, puna, wetland, snow_ice, water]   # legacy list (documentation only)
+# Precedence table (ecohydrology review 2026-11-20): land-cover group → ecosystem groups allowed to replace it.
+# A coarse ecosystem polygon may refine a generic land-cover class but never overwrite a more specific one
+# (bofedal land cover inside a puna polygon stays wetland; bare ground inside a páramo polygon stays bare).
+eco_override:
+  "null": [paramo, puna, wetland, snow_ice, water]
+  herbaceous_other: [paramo, puna, wetland, snow_ice, water]
+  shrubland: [paramo, puna, wetland, snow_ice, water]   # structure kept in grp_struct
+  puna: [paramo, wetland, snow_ice, water]
+  paramo: [wetland, snow_ice, water]
+  wetland: [water]
+  bare: [snow_ice, water, wetland]
+high_andean_forest_keywords: [QUENOAL, POLYLEPIS, RELICTO ALTOANDINO]
 lc_natural_groups: [herbaceous_other, shrubland, paramo, puna, wetland, bare, null]   # puna + wetland added 2026-11-19 (Peru 2015 land cover: northern "pajonal andino" is jalca in the 2018 ecosystem map)
 
 # Colombia, IDEAM páramo land cover 1:25k (priority páramo complexes): overlays on top of the above.
@@ -142,8 +155,8 @@ col_paramo_25k:
 # Which national groups are compatible with each GLanCE class (consistency flag): level 2 where GLanCE has one,
 # otherwise level 1. "partial" = plausible at 1:100k (mapping units contain the other cover).
 compatible_l2:
-  Grassland: [paramo, puna, wetland, herbaceous_other, pasture]
-  Agriculture: [agriculture, pasture]
+  Grassland: [paramo, puna, wetland, herbaceous_other, pasture, deforested_amazon]
+  Agriculture: [agriculture, pasture, deforested_amazon]
 compatible:
   Water: [water, wetland]
   Ice/snow: [snow_ice, bare]
@@ -151,7 +164,7 @@ compatible:
   Barren: [bare, snow_ice]
   Trees: [forest, dry_forest, plantation, secondary]
   Shrub: [shrubland, secondary, dry_forest, paramo, puna]
-  Herbaceous: [paramo, puna, wetland, herbaceous_other, pasture, agriculture]
+  Herbaceous: [paramo, puna, wetland, herbaceous_other, pasture, agriculture, deforested_amazon]
 partial:
   Trees: [agriculture, wetland]
   Shrub: [wetland, herbaceous_other]

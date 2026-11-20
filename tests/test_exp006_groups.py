@@ -66,7 +66,7 @@ def test_clc_rules(code, group):
     [  # Peru, Cobertura Vegetal 2015 (per_land_cover rules first), added 2026-11-19
         ("PAJONAL ANDINO", "puna"),
         ("HERBAZAL HIDROFITICO", "wetland"),
-        ("AREAS DE NO BOSQUE AMAZONICO", "agriculture"),
+        ("AREAS DE NO BOSQUE AMAZONICO", "deforested_amazon"),  # own group (review 2026-11-20)
         ("AREA ALTOANDINA CON ESCASA Y SIN VEGETACION", "bare"),
         ("JALCA", "paramo"),
         ("BOSQUE XERICO INTERANDINO", "dry_forest"),
@@ -87,3 +87,40 @@ def test_peru_land_cover_2015_groups(label, group):
 )
 def test_minam_2018_groups(label, group):
     assert exp006.eco_group(label, G["ecosystems"]) == group
+
+
+def _combine(lc_group, eco_label, country="PER"):
+    """national_columns on one synthetic Peru point (2015 land-cover label + 2018 ecosystem label)."""
+    import pandas as pd
+
+    lc_label = {
+        "wetland": "BOFEDAL",
+        "bare": "AREA ALTOANDINA CON ESCASA Y SIN VEGETACION",
+        "shrubland": "MATORRAL ARBUSTIVO",
+        "puna": "PAJONAL ANDINO",
+        "paramo": "PARAMO",
+    }[lc_group]
+    cfg = {"land_cover": {"PER": [{"year": 2015, "label": "CobVeg2013"}]}}
+    G2 = dict(G, compare_edition={"PER": 2015})
+    g = pd.DataFrame({"country": [country], "lc2015_label": [lc_label], "eco_minam_eco_2018": [eco_label]})
+    return exp006.national_columns(g, cfg, G2).iloc[0]
+
+
+@pytest.mark.parametrize(
+    ("lc", "eco", "expected"),
+    [
+        ("wetland", "PAJONAL DE PUNA HUMEDA", "wetland"),  # specific land cover is kept
+        ("bare", "PARAMO", "bare"),
+        ("puna", "JALCA", "paramo"),  # northern pajonal andino corrected to jalca
+        ("shrubland", "PAJONAL DE PUNA HUMEDA", "puna"),  # refined, structure kept in grp_struct
+    ],
+)
+def test_override_precedence(lc, eco, expected):
+    r = _combine(lc, eco)
+    assert r.grp_nat == expected
+    if lc == "shrubland":
+        assert r.grp_struct == "shrubland"
+
+
+def test_high_andean_forest_flag():
+    assert bool(_combine("puna", "BOSQUE RELICTO ALTOANDINO (QUENOAL Y OTROS)").high_andean_forest)

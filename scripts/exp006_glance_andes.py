@@ -535,7 +535,14 @@ def national_columns(g, cfg: dict, G: dict):
     # snow / water AND only where land cover is natural or missing; otherwise it is kept as context.
     natural = set(G["lc_natural_groups"]) - {None}
     lc_natural = lc_cmp.isna() | lc_cmp.isin(natural)
-    override = eco.isin(G["eco_override_groups"]) & lc_natural
+    # precedence table (ecohydrology review 2026-11-20): which ecosystem groups may replace each land-cover
+    # group, so a coarse ecosystem polygon never overwrites a more specific land-cover class
+    allowed = {("null" if k in (None, "null") else k): set(v) for k, v in G["eco_override"].items()}
+    lc_key = lc_cmp.fillna("null")
+    override = (
+        pd.Series([e in allowed.get(k, set()) for k, e in zip(lc_key, eco, strict=True)], index=g.index)
+        & eco.notna()
+    )
     comb = lc_cmp.copy()
     comb[override] = eco[override]
     comb[lc_cmp.isna() & ~override] = eco[lc_cmp.isna() & ~override]  # Peru: ecosystems only
@@ -554,6 +561,11 @@ def national_columns(g, cfg: dict, G: dict):
     if G.get("per_bofedal_overlay") and "bofedal_inv" in g:
         comb[(g["bofedal_inv"] == True) & lc_natural] = "wetland"  # noqa: E712 (object column with NaN)
     out_cols["grp_nat"] = comb.replace("UNMATCHED", None)
+    # structure kept separately: matorral stays shrub even where an ecosystem map calls the unit páramo / puna
+    out_cols["grp_struct"] = lc_cmp.where(lc_cmp.notna(), eco).replace("UNMATCHED", None)
+    # Polylepis / quenoal / high-Andean relict woodland: low-stature woodland in a páramo or puna matrix
+    hi = G.get("high_andean_forest_keywords", [])
+    out_cols["high_andean_forest"] = eco_label.map(lambda v: isinstance(v, str) and _kw(v, hi))
     return pd.DataFrame(out_cols)
 
 
@@ -697,6 +709,20 @@ def step_compare(cfg: dict) -> None:
         [herb.country, herb.elev_band], herb.grp_nat.fillna("(no map)"), normalize="index"
     ).round(3)
     band.to_csv(out(cfg, "herbaceous_national_share_by_elevation.csv"))
+    # GLanCE level-2 Grassland only (review 2026-11-20: the table above mixes in Herbaceous without level 2)
+    gr = g[g.l2 == "Grassland"]
+    gband = (
+        pd.crosstab([gr.country, gr.elev_band], gr.grp_nat.fillna("(no map)"), normalize="index")
+        .mul(100)
+        .round(1)
+    )
+    gband["n"] = gr.groupby(["country", "elev_band"]).size()
+    gband.to_csv(out(cfg, "grassland_national_share_by_elevation.csv"))
+    gstruct = pd.crosstab(
+        [gr.country, gr.elev_band], gr.grp_struct.fillna("(no map)"), normalize="index"
+    ).mul(100)
+    gstruct.round(1).to_csv(out(cfg, "grassland_structure_share_by_elevation.csv"))
+    print("\nGLanCE Grassland only: national group by elevation band (row %, n = points)\n", gband)
     cons = pd.crosstab([g.country, g.l1, g.l2], g.agreement.fillna("no map"), normalize="index").round(3)
     cons["n"] = g.groupby(["country", "l1", "l2"]).size()
     if "eco_per_region" in g:
@@ -738,7 +764,7 @@ DISPLAY = [  # national groups folded to ≤ 8 hues + neutral (dataviz: no 9th g
     ("Páramo / jalca", ["paramo"]),
     ("Puna", ["puna"]),
     ("Wetland / bofedal", ["wetland"]),
-    ("Pasture", ["pasture"]),
+    ("Pasture / deforested Amazon", ["pasture", "deforested_amazon"]),
     ("Agriculture / mosaics", ["agriculture"]),
     ("Shrub / secondary", ["shrubland", "secondary", "herbaceous_other"]),
     ("Forest / plantation", ["forest", "dry_forest", "plantation"]),
