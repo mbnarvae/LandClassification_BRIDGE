@@ -343,7 +343,11 @@ def step_extract(cfg: dict) -> None:
         for ed in cfg["land_cover"].get(country) or []:
             src = root / ed["path"]
             y = ed["year"]
-            if country == "ECU":
+            if "label" in ed and "code" not in ed:  # one label field, no hierarchy (Peru 2015)
+                a = join_layer(src, pts, [ed["label"]])
+                g.loc[pts.index, f"lc{y}_label"] = a[ed["label"]].map(lambda v: E3.norm(v) or None)
+                note(f"{country}_lc{y}", "label", g.loc[pts.index, f"lc{y}_label"].dropna())
+            elif country == "ECU":
                 cols = [
                     f for f in pyogrio.read_info(src)["fields"] if f not in ("area_super", "are", "objectid")
                 ]
@@ -366,9 +370,10 @@ def step_extract(cfg: dict) -> None:
         for eco in cfg["ecosystems"].get(country) or []:
             cols = [eco["label"], *eco.get("extra", [])]
             a = join_layer(root / eco["path"], pts, cols)
-            col = f"eco_{eco['name']}" if country != "PER" else "eco_per"
+            regional = eco["name"].startswith("per_")
+            col = "eco_per" if regional else f"eco_{eco['name']}"
             vals = a[eco["label"]].map(lambda v: E3.norm(v) or None)
-            if country == "PER":  # one column for all regional maps (they do not overlap)
+            if regional:  # one column for all Peruvian regional maps (they do not overlap)
                 hit = vals.notna()
                 g.loc[vals[hit].index, "eco_per"] = vals[hit]
                 g.loc[vals[hit].index, "eco_per_region"] = eco["name"]
@@ -390,8 +395,29 @@ def step_extract(cfg: dict) -> None:
                 g.loc[pts.index, f"ad{y}"] = v
             print(f"  [{country}] degraded areas {da['years'][0]}–{da['years'][-1]} sampled", flush=True)
         # wetlands and soil points (Ecuador)
-        wet = cfg["wetlands"].get(country)
-        if wet:
+        wet = cfg["wetlands"].get(country) or {}
+        if "bofedal_inventory" in wet:  # Peru: inside an inventoried bofedal, and distance to the nearest one
+            src = root / wet["bofedal_inventory"]
+            a = join_layer(src, pts, ["desc_cober"])
+            g.loc[pts.index, "bofedal_inv"] = a["desc_cober"].notna()
+            x0, y0, x1, y1 = pts.total_bounds
+            bof = pyogrio.read_dataframe(src, columns=[], bbox=(x0 - 0.02, y0 - 0.02, x1 + 0.02, y1 + 0.02))
+            near = gpd.sjoin_nearest(
+                pts[["geometry"]].to_crs(32718),
+                bof[["geometry"]].to_crs(32718),
+                how="left",
+                max_distance=cfg["wetlands"]["bofedal_max_distance_m"],
+                distance_col="bofedal_dist_m",
+            )
+            near = near[~near.index.duplicated(keep="first")]
+            g.loc[pts.index, "bofedal_dist_m"] = near["bofedal_dist_m"]
+            print(
+                f"  [{country}] bofedal inventory: {int(a['desc_cober'].notna().sum())} points inside, "
+                f"{int(near['bofedal_dist_m'].notna().sum())} within "
+                f"{cfg['wetlands']['bofedal_max_distance_m']} m",
+                flush=True,
+            )
+        if "ramsar" in wet:
             a = join_layer(root / wet["ramsar"], pts, ["nombre"])
             g.loc[pts.index, "ramsar"] = a["nombre"].map(lambda v: E3.norm(v) or None)
             soil = pd.read_csv(root / wet["soil_points"])
@@ -462,7 +488,15 @@ def national_columns(g, cfg: dict, G: dict):
         sel = g.country == country
         for ed in eds or []:
             y = ed["year"]
-            if country == "ECU":
+            if "code" not in ed and country != "ECU":  # label-only edition (Peru 2015): no stability class
+                rules = G.get(f"{country.lower()}_land_cover", []) + G["ecosystems"]  # e.g. per_land_cover
+                out_cols.setdefault(f"grp_lc{y}", pd.Series(index=g.index, dtype=object))
+                out_cols[f"grp_lc{y}"][sel] = (
+                    g.loc[sel, f"lc{y}_label"]
+                    .map(lambda v, r=rules: eco_group(v, r))
+                    .replace("UNMATCHED", None)
+                )
+            elif country == "ECU":
                 l2 = g.loc[sel, f"lc{y}_l2"]
                 out_cols.setdefault(f"stab_{y}", pd.Series(index=g.index, dtype=object))
                 out_cols[f"stab_{y}"][sel] = l2.map(lambda v: (G["ecu_land_cover"].get(v) or {}).get("stab"))
@@ -481,7 +515,10 @@ def national_columns(g, cfg: dict, G: dict):
                 out_cols[f"stab_{y}"][sel] = code.where(code.str.len() >= 3).str[:3]
                 out_cols.setdefault(f"grp_lc{y}", pd.Series(index=g.index, dtype=object))
                 out_cols[f"grp_lc{y}"][sel] = code.map(lambda c: clc_group(c, G["col_clc"]))
-    eco_cols = [c for c in ("eco_maate_ecosistemas", "eco_ideam_eco_2024", "eco_per") if c in g]
+    # Peru: national MINAM map first (one legend nationwide), regional maps only where it has no label
+    eco_cols = [
+        c for c in ("eco_maate_ecosistemas", "eco_ideam_eco_2024", "eco_minam_eco_2018", "eco_per") if c in g
+    ]
     eco = pd.Series(index=g.index, dtype=object)
     eco_label = pd.Series(index=g.index, dtype=object)
     for c in eco_cols:
@@ -513,6 +550,9 @@ def national_columns(g, cfg: dict, G: dict):
         par = code.str.startswith(tuple(p25["paramo_codes"])) & lc_natural
         comb[par] = "paramo"
         comb[wet] = "wetland"
+    # Peru bofedal inventory 2023: inside a polygon → wetland where land cover is natural or missing
+    if G.get("per_bofedal_overlay") and "bofedal_inv" in g:
+        comb[(g["bofedal_inv"] == True) & lc_natural] = "wetland"  # noqa: E712 (object column with NaN)
     out_cols["grp_nat"] = comb.replace("UNMATCHED", None)
     return pd.DataFrame(out_cols)
 
@@ -645,8 +685,7 @@ def step_compare(cfg: dict) -> None:
         tabs[f"{country}_l1_x_nat"] = pd.crosstab(d.l1, d.grp_nat.fillna("(no map)"))
         tabs[f"{country}_l2_x_nat"] = pd.crosstab(d.l2, d.grp_nat.fillna("(no map)"))
         tabs[f"{country}_l2_x_eco"] = pd.crosstab(d.l2, d.grp_eco.fillna("(no map)"))
-        if country != "PER":
-            tabs[f"{country}_l2_x_lc"] = pd.crosstab(d.l2, d.grp_lc.fillna("(no map)"))
+        tabs[f"{country}_l2_x_lc"] = pd.crosstab(d.l2, d.grp_lc.fillna("(no map)"))
     xdir = cfg["out"] / "crosstabs"
     xdir.mkdir(exist_ok=True)
     for k, t in tabs.items():
@@ -664,6 +703,27 @@ def step_compare(cfg: dict) -> None:
         pe = g[(g.country == "PER") & (g.l1 == "Herbaceous")]
         reg = pd.crosstab(pe.eco_per_region.fillna("(no regional map)"), pe.grp_nat.fillna("(no map)"))
         reg.to_csv(out(cfg, "peru_herbaceous_by_region.csv"))
+    pe = g[g.country == "PER"]
+    if "eco_minam_eco_2018" in pe and "eco_per" in pe:  # national vs regional ecosystem maps (same legend)
+        both = pe[pe.eco_minam_eco_2018.notna() & pe.eco_per.notna()]
+        nat = both.eco_minam_eco_2018.map(lambda v: eco_group(v, G["ecosystems"]))
+        regl = both.eco_per.map(lambda v: eco_group(v, G["ecosystems"]))
+        pd.crosstab(nat.rename("national_2018"), regl.rename("regional")).to_csv(
+            out(cfg, "peru_national_vs_regional_ecosystems.csv")
+        )
+        print(
+            f"\nPeru: national vs regional ecosystem group agree at {(nat == regl).mean():.1%} "
+            f"of {len(both)} points"
+        )
+    if "bofedal_dist_m" in pe:  # GLanCE class vs distance to the nearest inventoried bofedal
+        dist = pe.bofedal_dist_m.where(pe.bofedal_inv != True, 0.0)  # noqa: E712
+        ring = pd.cut(dist, [-1, 0, 100, 500, 1000], labels=["inside", "≤100 m", "100–500 m", "500–1000 m"])
+        ring = ring.astype(object).fillna("> 1000 m")
+        bt = pd.crosstab(pe.l1 + " / " + pe.l2, ring)[
+            ["inside", "≤100 m", "100–500 m", "500–1000 m", "> 1000 m"]
+        ]
+        bt.to_csv(out(cfg, "peru_bofedal_distance_by_glance_class.csv"))
+        print("\nPeru: GLanCE class vs distance to the nearest inventoried bofedal (2023)\n", bt)
     cons.to_csv(out(cfg, "consistency_by_class.csv"))
     unmatched = pd.concat([g.loc[g.grp_eco == "UNMATCHED", c] for c in g if c.startswith("eco_") and c in g])
     with pd.option_context("display.width", 220, "display.max_columns", 30):

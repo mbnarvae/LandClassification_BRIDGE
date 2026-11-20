@@ -88,6 +88,7 @@ ecosystems:
   - {contains: [GLACIARES Y NIVALES], group: snow_ice}
   - {contains: [COMPLEJOS ROCOSOS], group: bare}           # IDEAM unit, definition unverified; never overrides land cover
   - {contains: [PERIGLACIAR, ROCOSO, AFLORAMIENTO, DESIERTO], group: bare}   # "periglaciar y glaciar": split with a glacier inventory before Noah-MP use
+  - {contains: [GLACIAR], group: snow_ice}                 # MINAM 2018 "Glaciar" (after PERIGLACIAR on purpose)
   - {contains: [LAGO, LAGOS, LAGUNA, RIO, RIOS, EMBALSE, EMBALSES, CUERPO DE AGUA, ESPEJO], group: water}
   - {contains: [URBAN, ARTIFICIALIZADO, MINERA, INFRAESTRUCTURA], group: urban}
   - {contains: [GANADERO], group: pasture}                  # IDEAM "agroecosistema ganadero" = livestock pasture
@@ -101,12 +102,37 @@ ecosystems:
   - {contains: [PUNA], group: puna}                          # pajonal de puna húmeda / seca, matorral de puna seca
   - {contains: [ARBUSTAL, MATORRAL], group: shrubland}
   - {contains: [HERBAZAL], group: herbaceous_other}
-wet_keywords: [INUNDABLE, BOFEDAL, TURBERA, LACUSTRE, HUMEDAL, PANTAN, RIPARIO]
+  # MINAM national map 2018 (added 2026-11-19): labels not in the regional maps
+  - {contains: [PASTIZALES], group: herbaceous_other}        # "Pastizales/Herbazales": natural vs managed NOT verified
+  - {contains: [LOMA], group: herbaceous_other}              # lomas costeras (fog vegetation), coastal, outside the zone
+  - {contains: [VARILLAL, MANGLAR], group: forest}           # lowland forest types, outside the zone
+  - {contains: [SABANA], group: herbaceous_other}            # lowland savanna (Pampas del Heath), outside the zone
+wet_keywords: [INUNDABLE, BOFEDAL, TURBERA, LACUSTRE, HUMEDAL, PANTAN, RIPARIO, HIDROFITICO]
+
+# Peru, Mapa Nacional de Cobertura Vegetal 2015 (CobVeg2013 field): rules checked BEFORE the ecosystem rules.
+# In this map páramo and jalca are their own classes, so "Pajonal andino" is the remaining high-Andean
+# grassland, i.e. puna (judgement call; review for the northern Andes).
+per_land_cover:
+  - {contains: [AREAS DE NO BOSQUE], group: agriculture}     # "áreas de no bosque amazónico": deforested / anthropic
+  - {contains: [HERBAZAL HIDROFITICO], group: wetland}
+  - {contains: [PAJONAL ANDINO], group: puna}
+  - {contains: [AREA ALTOANDINA], group: bare}               # "con escasa y sin vegetación"
+  - {contains: [AGRICULTURA], group: agriculture}
+  - {contains: [CENTRO MINERO, AREA URBANA], group: urban}
+  - {contains: [COCHAS, REPRESA], group: water}
+  - {contains: [CARDONAL, SABANA XERICA, BOSQUE XERICO, BOSQUE SECO], group: dry_forest}
+  - {contains: [TILLANDSIAL], group: bare}
+  - {contains: [VEGETACION DE ISLA], group: null}
+  - {contains: [ESCLEROFILA], group: forest}                 # lowland white-sand vegetation, outside the zone
+
+# Peru, national bofedal inventory 2023 (Sentinel-1/2, 2021): a point inside a polygon becomes wetland where the
+# land-cover group is natural or missing (same rule as the Colombian páramo 1:25k peat / swamp overlay).
+per_bofedal_overlay: true
 
 # When the ecosystem group may replace the land-cover group: only these ecosystem groups, and only where the
 # land-cover group is natural or missing (a páramo polygon over CLC pasture stays pasture, tagged eco_context).
 eco_override_groups: [paramo, puna, wetland, snow_ice, water]
-lc_natural_groups: [herbaceous_other, shrubland, paramo, bare, null]
+lc_natural_groups: [herbaceous_other, shrubland, paramo, puna, wetland, bare, null]   # puna + wetland added 2026-11-19 (Peru 2015 land cover: northern "pajonal andino" is jalca in the 2018 ecosystem map)
 
 # Colombia, IDEAM páramo land cover 1:25k (priority páramo complexes): overlays on top of the above.
 col_paramo_25k:
@@ -135,4 +161,4 @@ partial:
 
 # National edition used for the class comparison (land cover): the most detailed edition close to the GLanCE
 # segment ends (most MapBiomas segments end in 2018). ECU 2014 has a real pasture / mosaic split; 2016–2018 do not.
-compare_edition: {ECU: 2014, COL: 2018}
+compare_edition: {ECU: 2014, COL: 2018, PER: 2015}   # PER: only edition (Cobertura Vegetal 2015)

@@ -3,6 +3,17 @@
 Human-readable summary of experiments (manual and autoresearch). Newest first.
 Per-run numbers live in `autoresearch/results.tsv`; keep this file to conclusions and decisions.
 
+## 2026-11-19 — exp006_glance_andes: Peru national layers added
+- New Peru data filed in `Organized_Database/Peru/LandCover_Ecosystems/`: MINAM national ecosystem map 2018
+  (R.M. 440-2018), Mapa Nacional de Cobertura Vegetal 2015, national bofedal inventory 2023 (Sentinel-1/2 2021;
+  agency not stated in the file). Peru now uses national land cover (2015) and the national ecosystem map first,
+  regional maps only as gap-fill; bofedal polygons overlay as wetland where land cover is natural.
+- Before → after for Peru GLanCE Grassland (n = 34,897): points without any national map 42 % → 0 %.
+  Peru has one land-cover edition, so the stability test still covers only Colombia and Ecuador.
+- Fixed while doing it: `puna` and `wetland` were missing from `lc_natural_groups`, so the ecosystem map could
+  not correct the 2015 "pajonal andino" (mapped to puna) where MINAM 2018 says jalca / páramo (northern Peru).
+- Numbers above are descriptive; interpretation still to be reviewed (ecohydrology-reviewer) before use.
+
 ## 2026-11-18 — exp005_ec_sites_dense_hier (setup, Colab)
 - Frozen encoders only (no fine-tuning): can they detect páramo, flooded páramo (bofedal-like) and wetlands by
   themselves? Same sites, HLS inputs and six encoders as EXP004. Pipeline: `docs/science/frozen_fm_pipeline.md`.

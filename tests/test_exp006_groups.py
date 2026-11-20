@@ -59,3 +59,31 @@ def test_bare_and_dry_forest_never_override_land_cover():
 )
 def test_clc_rules(code, group):
     assert exp006.clc_group(code, G["col_clc"]) == group
+
+
+@pytest.mark.parametrize(
+    ("label", "group"),
+    [  # Peru, Cobertura Vegetal 2015 (per_land_cover rules first), added 2026-11-19
+        ("PAJONAL ANDINO", "puna"),
+        ("HERBAZAL HIDROFITICO", "wetland"),
+        ("AREAS DE NO BOSQUE AMAZONICO", "agriculture"),
+        ("AREA ALTOANDINA CON ESCASA Y SIN VEGETACION", "bare"),
+        ("JALCA", "paramo"),
+        ("BOSQUE XERICO INTERANDINO", "dry_forest"),
+    ],
+)
+def test_peru_land_cover_2015_groups(label, group):
+    assert exp006.eco_group(label, G["per_land_cover"] + G["ecosystems"]) == group
+
+
+@pytest.mark.parametrize(
+    ("label", "group"),
+    [  # MINAM national ecosystem map 2018
+        ("GLACIAR", "snow_ice"),
+        ("ZONA PERIGLACIAR Y GLACIAR", "bare"),  # periglacial stays bare
+        ("PANTANO HERBACEO-ARBUSTIVO", "wetland"),
+        ("PASTIZALES/HERBAZALES", "herbaceous_other"),
+    ],
+)
+def test_minam_2018_groups(label, group):
+    assert exp006.eco_group(label, G["ecosystems"]) == group
