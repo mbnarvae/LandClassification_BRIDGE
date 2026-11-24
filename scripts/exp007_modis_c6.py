@@ -835,6 +835,108 @@ def step_compare(cfg: dict) -> None:
             )
 
 
+def step_glaciers(cfg: dict) -> None:
+    """Snow / ice check against an independent, year-matched reference: ESA WorldCover (class 70, 10 m) as a
+    fraction on the 1/240° grid, compared with official and rebuilt IGBP 15 → compare/glaciers_<year>.csv."""
+    import io
+
+    import numpy as np
+    import pandas as pd
+    import rasterio
+    from rasterio.transform import from_origin
+    from rasterio.windows import from_bounds
+
+    g = cfg["glaciers"]
+    ee = ee_init(cfg)
+    zone, x0, y0 = zone_grid(cfg)
+    H, W = zone.shape
+    t = TILE_PX
+    dem_src = rasterio.open(REPO_ROOT / g["dem"])
+    for year, asset in g["worldcover"].items():
+        path = cfg["out"] / "maps" / f"worldcover_snowpct_{year}.tif"
+        if not path.exists():
+            img = ee.ImageCollection(asset).first().eq(g["snow_class"]).unmask(0).multiply(100).toFloat()
+            frac = img.reduceResolution(ee.Reducer.mean(), maxPixels=4096).rename("snow")
+            out = np.full((H, W), 255, np.uint8)
+            for i in range(0, H, t):
+                for j in range(0, W, t):
+                    m = zone[i : i + t, j : j + t]
+                    if not m.any():
+                        continue
+                    bx = (
+                        x0 + j * GRID_DEG,
+                        y0 - (i + t) * GRID_DEG,
+                        x0 + (j + t) * GRID_DEG,
+                        y0 - i * GRID_DEG,
+                    )
+                    win = from_bounds(*bx, dem_src.transform)
+                    dem = dem_src.read(1, window=win, boundless=True, fill_value=-9999)
+                    h, w = m.shape
+                    if dem.size == 0 or dem.max() < g["min_elevation_m"]:
+                        out[i : i + h, j : j + w][m] = 0
+                        continue
+                    req = {
+                        "expression": frac,
+                        "fileFormat": "NPY",
+                        "grid": {
+                            "dimensions": {"width": t, "height": t},
+                            "affineTransform": {
+                                "scaleX": GRID_DEG,
+                                "shearX": 0,
+                                "translateX": bx[0],
+                                "shearY": 0,
+                                "scaleY": -GRID_DEG,
+                                "translateY": bx[3],
+                            },
+                            "crsCode": "EPSG:4326",
+                        },
+                    }
+                    arr = np.load(io.BytesIO(ee.data.computePixels(req)), allow_pickle=False)["snow"]
+                    out[i : i + h, j : j + w][m] = np.clip(np.round(arr[:h, :w]), 0, 100).astype(np.uint8)[m]
+            prof = {
+                "driver": "GTiff",
+                "dtype": "uint8",
+                "count": 1,
+                "height": H,
+                "width": W,
+                "crs": "EPSG:4326",
+                "transform": from_origin(x0, y0, GRID_DEG, GRID_DEG),
+                "nodata": 255,
+                "compress": "deflate",
+            }
+            with rasterio.open(path, "w", **prof) as dst:
+                dst.write(out, 1)
+            print(f"  WorldCover {year} snow fraction written", flush=True)
+        ref = rasterio.open(path).read(1).astype(float)
+        lat = y0 - (np.arange(H) + 0.5) * GRID_DEG
+        area = (GRID_DEG * 111.32) ** 2 * np.cos(np.radians(lat))[:, None] * np.ones((1, W))  # km²
+        ok = ref <= 100
+        rows = [{"map": "WorldCover (10 m, fraction)", "snow_km2": float((ref[ok] / 100 * area[ok]).sum())}]
+        mapyear = g["map_year"][year]
+        maps = {"official": f"official_LC_Type1_{mapyear}.tif"}
+        maps |= {r: f"{r}_LC_Type1_{mapyear}.tif" for r in ("exp007", "exp007vcf", "exp007vcftrees")}
+        glacier = ok & (ref >= g["glacier_pct"])
+        for name, f in maps.items():
+            a = rasterio.open(cfg["out"] / "maps" / f).read(1)
+            snow = a == 15
+            cls = pd.Series(a[glacier]).value_counts(normalize=True)
+            rows.append(
+                {
+                    "map": f"{name} {mapyear}",
+                    "snow_km2": float(area[snow].sum()),
+                    f"recall_wc>={g['glacier_pct']}%": float(snow[glacier].mean()),
+                    "mean_wc_pct_in_mapped_snow": float(ref[snow & ok].mean())
+                    if (snow & ok).any()
+                    else np.nan,
+                    "glacier_px_as_barren": float(cls.get(16, 0)),
+                    "glacier_px_as_other": float(1 - cls.get(15, 0) - cls.get(16, 0)),
+                }
+            )
+        d = pd.DataFrame(rows)
+        d.to_csv(cfg["out"] / "compare" / f"glaciers_{year}.csv", index=False)
+        print(d.round(3).to_string(index=False))
+
+
 STEPS = [
     "training_nbar",
     "zone_nbar",
@@ -846,6 +948,7 @@ STEPS = [
     "hmm",
     "official",
     "compare",
+    "glaciers",
 ]
 
 

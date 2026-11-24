@@ -109,6 +109,19 @@ deviations:   # differences from the paper; extend as they appear
      (official LCCS3 tundra 3.9 % of the zone; no effect on IGBP)."
   - "No urban prior (paper: C5 2001 urban mask + annual urban classification): rebuilt urban 3 % vs 0.6 %."
   - "Cross-validation is global (10° blocks over worldwide STEP sites); no Andes-only accuracy estimate."
+  # Audit 2026-11-24 (paper §2.1–2.4 re-read line by line):
+  - "Priors: only the canopy / ground-cover prior (VCF) is implemented (--run vcf). The paper's other priors are
+     missing in every run: land type (moving-window class frequencies of the previous collection + MOD44W),
+     leaf type / phenology (RF on WorldClim), annual / perennial and wetlands (12 km windows), cropland
+     intensity, urban (Mertes 2015). C5 MCD12Q1 / MOD44B are no longer in Earth Engine."
+  - "Snow / ice: 27 STEP site-years in the GLanCE translation (spatial-CV recall 2 / 27) and no land-type prior.
+     Against WorldCover 2020 (1513 km² ≥ 1500 m) the rebuild maps 416 km² (recall 28 %) and the official 652 km²
+     (44 %); both put the missed glacier pixels in barren (step `glaciers`)."
+  - "HMM run over 2016–2020 (5 years) instead of 2001–current; the official labels come from an 18–20 year chain."
+  - "Training rows: features averaged over the current + 2 preceding years (one row per site-year). The paper
+     ('three annual mean values for each of 67 metrics') can also be read as three rows per site-year — ambiguous."
+  - "Smoothing per calendar year (73 dates) with linear gap fill; the paper smooths the 5-day series with penalised
+     splines and gap-fills across years."
 
 # Map figures (scripts/fig_exp007_maps.py): official MCD12Q1 vs the three rebuilt runs, IGBP LC_Type1.
 map_figures:
@@ -128,3 +141,13 @@ map_figures:
     antisana: {name: Antisana, bbox: [-78.784, -0.759, -77.809, -0.039]}
     zhurucay: {name: Zhurucay, bbox: [-79.357, -3.426, -78.684, -2.963]}
   paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper
+
+# Snow / ice check (step `glaciers`): independent, year-matched reference. GLIMS (GLIMS/20230607) outlines in
+# the zone date mostly 1998–2009, too old for 2016–2020 maps; ESA WorldCover class 70 (snow and ice) is used instead.
+glaciers:
+  worldcover: {2020: ESA/WorldCover/v100}   # v100 = 2020 imagery
+  map_year: {2020: 2020}                     # MCD12Q1 / rebuild year compared with each WorldCover edition
+  snow_class: 70
+  glacier_pct: 50                            # pixels ≥ 50 % snow / ice in WorldCover count as glacier pixels
+  min_elevation_m: 4300                      # tiles below this never queried (no glaciers)
+  dem: data/processed/exp006/dem_0p0025.tif
