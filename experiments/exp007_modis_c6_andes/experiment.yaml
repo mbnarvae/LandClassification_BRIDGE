@@ -104,3 +104,22 @@ deviations:   # differences from the paper; extend as they appear
      (official LCCS3 tundra 3.9 % of the zone; no effect on IGBP)."
   - "No urban prior (paper: C5 2001 urban mask + annual urban classification): rebuilt urban 3 % vs 0.6 %."
   - "Cross-validation is global (10° blocks over worldwide STEP sites); no Andes-only accuracy estimate."
+
+# Map figures (scripts/fig_exp007_maps.py): official MCD12Q1 vs the three rebuilt runs, IGBP LC_Type1.
+map_figures:
+  year: 2018
+  maps_dir: data/processed/exp007/maps
+  output_dir: data/processed/exp007/figures
+  runs:                                    # map file prefix → panel title
+    exp007: "Rebuild: no prior"
+    exp007vcf: "Rebuild: VCF prior"
+    exp007vcftrees: "Rebuild: VCF tree labels"
+  diff_run: exp007                         # rebuild compared with the official map in the last zone panel
+  zone_downsample: 4                       # majority of 4×4 pixels for the full-zone panels (display only)
+  dem: data/processed/exp006/dem_0p0025.tif
+  contours_m: [3000, 3500, 4000]
+  countries: ~/Documents/NoahMP_static_data/analysis/ne_10m_countries.geojson
+  sites:                                   # rectangles from EXP003 (Organized_Database/Ecuador/rectangles_landuse)
+    antisana: {name: Antisana, bbox: [-78.784, -0.759, -77.809, -0.039]}
+    zhurucay: {name: Zhurucay, bbox: [-79.357, -3.426, -78.684, -2.963]}
+  paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper
