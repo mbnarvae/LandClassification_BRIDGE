@@ -3,6 +3,11 @@
 # Source of the method: Sulla-Menashe, Gray, Abercrombie & Friedl (2019), Remote Sensing of Environment 222:183–194,
 # and its Supplementary Material (Tables S1–S9; ~/Downloads/1-s2.0-S0034425718305686-mmc1.pdf).
 # Everything that is NOT as in the paper is listed under `deviations` — keep that list complete.
+# Checked 2026-11-24: MOD12 ATBD Version 5.0 (Strahler et al., 1 May 1999; lpdaac.usgs.gov/documents/437) is the
+# PRE-LAUNCH design (1 km, 12 × 32-day composites, decision trees / neural nets, quarterly product, no priors,
+# no HMM, no LCCS layers). It does not specify any C6 step, so no deviation is resolved by it. Used only for the
+# IGBP class definitions (its Table 1): tree cover 10–30 % savanna, 30–60 % woody savanna, > 60 % forest, all
+# with trees > 2 m; grassland tree + shrub < 10 %; woody cover < 2 m is shrubland (closed > 60 %, open 10–60 %).
 id: exp007_modis_c6_andes
 
 zone: {from: exp006, raster: data/processed/exp006/zone_1500m.tif, min_elevation_m: 1500}
