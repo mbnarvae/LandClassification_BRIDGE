@@ -54,6 +54,67 @@ def smooth(series: np.ndarray, lam: float) -> np.ndarray:
     return out
 
 
+def whittaker_weighted(y: np.ndarray, lam: float, min_valid: int = 2) -> np.ndarray:
+    """Weighted Whittaker smoother, vectorised over rows: solves (W + λ DᵀD) z = W y per row.
+
+    ``y``: (rows, dates) with NaN for missing dates (weight 0, so gaps are filled by the smoother itself, not by
+    prior linear interpolation). D = second differences, i.e. the discrete penalised smoothing spline (Eilers
+    2003). Banded Cholesky (bandwidth 2) run date by date for all rows at once. Rows with fewer than
+    ``min_valid`` values → NaN.
+    """
+    y = np.asarray(y, float)
+    n, T = y.shape
+    w = (~np.isnan(y)).astype(float)
+    b = np.where(w > 0, y, 0.0)
+    # bands of DᵀD for second differences
+    m0 = np.full(T, 6.0)
+    m0[[0, -1]] = 1.0
+    m0[[1, -2]] = 5.0
+    m1 = np.full(T - 1, -4.0)
+    m1[[0, -1]] = -2.0
+    m2 = np.ones(T - 2)
+    a0 = w + lam * m0 + 1e-10  # (n, T); tiny ridge keeps all-missing rows solvable (they are set to NaN)
+    a1 = np.broadcast_to(lam * m1, (n, T - 1))
+    a2 = np.broadcast_to(lam * m2, (n, T - 2))
+    d = np.empty((n, T))  # L diagonal
+    l1 = np.zeros((n, T))  # L[i, i-1]
+    l2 = np.zeros((n, T))  # L[i, i-2]
+    for i in range(T):
+        if i >= 2:
+            l2[:, i] = a2[:, i - 2] / d[:, i - 2]
+        if i >= 1:
+            l1[:, i] = (a1[:, i - 1] - (l2[:, i] * l1[:, i - 1] if i >= 2 else 0.0)) / d[:, i - 1]
+        d[:, i] = np.sqrt(a0[:, i] - l1[:, i] ** 2 - l2[:, i] ** 2)
+    u = np.empty((n, T))  # L u = b
+    for i in range(T):
+        s = b[:, i].copy()
+        if i >= 1:
+            s -= l1[:, i] * u[:, i - 1]
+        if i >= 2:
+            s -= l2[:, i] * u[:, i - 2]
+        u[:, i] = s / d[:, i]
+    z = np.empty((n, T))  # Lᵀ z = u
+    for i in range(T - 1, -1, -1):
+        s = u[:, i].copy()
+        if i + 1 < T:
+            s -= l1[:, i + 1] * z[:, i + 1]
+        if i + 2 < T:
+            s -= l2[:, i + 2] * z[:, i + 2]
+        z[:, i] = s / d[:, i]
+    z[w.sum(1) < min_valid] = np.nan
+    return z
+
+
+def smooth_window(series: np.ndarray, lam: float, keep: slice | None = None) -> np.ndarray:
+    """(pixels, dates, bands) with NaN → weighted-Whittaker smoothed series; ``keep`` selects the dates returned
+    (e.g. the middle year of a 3-year window)."""
+    P, T, B = series.shape
+    out = np.empty_like(series, dtype=float)
+    for k in range(B):
+        out[:, :, k] = whittaker_weighted(series[:, :, k], lam)
+    return out if keep is None else out[:, keep]
+
+
 def indices(refl: np.ndarray) -> np.ndarray:
     """Table S5 indices from reflectance (pixels, dates, 7 bands as BANDS, unit reflectance)."""
     b = {name: refl[..., i] for i, name in enumerate(BANDS)}
@@ -80,8 +141,23 @@ def feature_names() -> list[str]:
 def annual_features(
     series: np.ndarray, lam: float = 10.0, snow_ndsi: float = 0.4, snow_free_min: int = 10
 ) -> np.ndarray:
-    """(pixels, dates, 7) reflectance with NaN → (pixels, 67) features in ``feature_names()`` order."""
-    sm = smooth(series, lam)
+    """(pixels, dates, 7) reflectance with NaN → (pixels, 67) features in ``feature_names()`` order.
+
+    Run 1: per-year series, linear gap fill + Whittaker (``smooth``)."""
+    return features_from_smoothed(smooth(series, lam), snow_ndsi, snow_free_min)
+
+
+def annual_features_window(
+    window: np.ndarray, keep: slice, lam: float, snow_ndsi: float = 0.4, snow_free_min: int = 10
+) -> np.ndarray:
+    """Run 2: (pixels, dates of previous + target + next year, 7) → weighted Whittaker over the whole window,
+    features from the target-year dates ``keep`` only (gaps filled from the neighbouring years)."""
+    return features_from_smoothed(smooth_window(window, lam, keep), snow_ndsi, snow_free_min)
+
+
+def features_from_smoothed(sm: np.ndarray, snow_ndsi: float = 0.4, snow_free_min: int = 10) -> np.ndarray:
+    """Smoothed (pixels, dates, 7) → 67 features (percentiles / std of snow-free dates if > ``snow_free_min``)."""
+    series = sm
     idx = indices(sm)
     snow = idx[..., INDICES.index("NDSI")] > snow_ndsi
     vals = np.concatenate([sm[..., [BANDS.index(b) for b in FEATURE_BANDS]], idx], axis=-1)  # (P, T, 11)

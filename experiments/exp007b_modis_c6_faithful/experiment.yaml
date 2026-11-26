@@ -1,0 +1,130 @@
+# EXP007b — second, more faithful run of the MODIS C6 land-cover rebuild (Sulla-Menashe et al. 2019).
+# Run 1 (experiments/exp007_modis_c6_andes, git tag exp007-r1, outputs data/processed/exp007) is kept as is;
+# this run writes to data/processed/exp007b and shares only the raw NBAR downloads with it.
+# Changes vs run 1 (decided 2026-11-24, see the audit in run 1's deviations list):
+#   1. years 2001–2020 (HMM over a 20-year chain, as the official product; year-matched national editions)
+#   2. smoothing: weighted Whittaker over a 3-year window (missing dates weight 0, no linear fill), λ by
+#      hold-out RMSE, target year kept — gap filling borrows from neighbouring years as in the paper
+#   3. training rows: one row per stable site-year with that year's features (same input as prediction);
+#      the 3-year mean (run 1) and 201-feature readings are compared by spatial CV (step train_rows)
+#   4. priors (paper §2.3) from the previous MODIS collection, as the paper did (C5 → C6; here C6 → C6.1):
+#      land type, leaf type / phenology (RF on WorldClim), land use and wetlands (12 km windows), canopy (VCF),
+#      urban (C6 2001 urban base mask + GHSL built-up prior); combined as posterior ∝ RF probability × prior
+#   5. HMM transition matrix as in the BU-LCSC mtlchmm code (transition_prior 0.1)
+id: exp007b_modis_c6_faithful
+output_dir: data/processed/exp007b
+raw_dirs: {training_nbar: data/processed/exp007/training_nbar, zone_nbar: data/processed/exp007/zone_nbar}
+years: [2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020]
+nbar_years: [2000, 2021]                   # 2000 and 2021 only as smoothing context / preceding years
+zone: {from: exp006, raster: data/processed/exp006/zone_1500m.tif, min_elevation_m: 1500}
+earth_engine: {project: "651027740214"}    # Earth Engine cloud project (number), verified 2026-11-19
+
+# ---- Step 1: NBAR features (paper §2.1, Table S5) -------------------------------------------------------------
+nbar:
+  collection: MODIS/061/MCD43A4            # daily NBAR, 500 m (C6.1 in Earth Engine; paper used C6)
+  quality: MODIS/061/MCD43A2
+  step_days: 5                             # sampled every 5 days, then penalised smoothing spline, gap-filled
+  bands:  {B1: red, B2: nir, B3: blue, B4: green, B5: swir1, B6: swir2, B7: swir3}
+  feature_bands: [B1, B2, B4, B5, B6, B7]  # blue excluded (paper §2.1)
+  indices:                                 # Table S5
+    EVI2: "(B2 - B1) / (B2 + 2.4 * B1 + 1)"
+    NDSI: "(B4 - B6) / (B4 + B6)"
+    NDWI: "(B2 - B5) / (B2 + B5)"
+    NDII1: "(B2 - B6) / (B2 + B6)"
+    NDII2: "(B2 - B7) / (B2 + B7)"
+  percentiles: [10, 33, 50, 67, 90]        # + standard deviation → 11 × 6 = 66 features
+  snow_count: true                         # number of snow-flagged days → feature 67
+  snow_free_min: 10                        # percentiles from snow-free values if > 10 of them, else all values
+  whittaker_lambda: 1.0                    # smoothing strength, chosen 2026-11-20: lowest RMSE on hidden EVI2 values
+                                           # (2,000 STEP sites, 2018; 0.0081 at λ=0.5–1 vs 0.0117 at λ=200)
+  snow_ndsi: 0.4                           # snow flag on the smoothed data (paper: threshold not given)
+  qa_max: 1                                # mandatory QA 0 (full inversion) and 1 (magnitude inversion) kept
+  smoothing: weighted_3yr                  # run 1: per_year_linear (linear fill + Whittaker per calendar year)
+  lambda_selection: {year: 2018, sites: 3000, lambdas: [0.3, 1, 3, 10, 30, 100, 300]}
+  # 2026-11-25 (step smoothing_lambda, 17,431 hidden clear observations at 3,000 STEP sites, 2018): RMSE EVI2
+  # 0.0283 at λ = 1 (λ 3: 0.0284; 0.3: 0.0296; 300: 0.0398) → λ = 1. On the same hidden values run 1's linear
+  # fill + per-year Whittaker is slightly better (0.0271; cloudy sites 0.026 vs 0.033, n = 115). Kept because it
+  # is the paper's method and fills years without clear dates from the neighbouring years (run 1 cannot).
+  training_years_mean: 3                   # training: mean of the current and two preceding years (paper §2.2)
+
+# ---- Step 2: Random forests per node of the hierarchy (paper Fig. 2) -----------------------------------------
+hierarchy:   # node: classes it separates; each node trained only on sites that carry its attribute
+  land_type:      [barren, snow_ice, water, vegetated]
+  canopy_ground:  [tree_dense, tree_open, tree_sparse, groundcover_dense, groundcover_sparse]
+  ground_dense:   [shrub_dense, shrub_grass_mix, grass_dense]
+  ground_sparse:  [sparse_shrub, sparse_grass]
+  leaf_phenology: [ENF, EBF, DNF, DBF, broadleaf_needleleaf_mix, broadleaf_evergreen_deciduous_mix]
+  hydrology_woody: [dryland_woody, wetland_woody]
+  hydrology_herb:  [dryland_herbaceous, wetland_herbaceous]
+  land_use_tree_sparse_open: [natural_open_forest, forest_cropland_mosaic]
+  land_use_grass: [natural_herbaceous, natural_herbaceous_cropland_mosaic, croplands]
+  urban:          [not_urban, urban]
+random_forest: {n_estimators: 500, implementation: sklearn}   # paper: R randomForest (Liaw & Wiener 2002)
+
+# Training sites: GLanCE (Stanimirova et al. 2023) rows with Dataset_Code 1 (STEP), worldwide, as in the paper.
+# GLanCE stores STEP sites with GLanCE labels, so each hierarchy attribute is translated from GLanCE fields:
+training:
+  source: ~/Downloads/bu_glance_training_dataV1.parquet
+  dataset_codes: [1]                      # STEP only (700 = MODIS_algo kept for a sensitivity run)
+  rows: per_year                          # run 1: mean3; sensitivity: stack3 (step train_rows)
+  rows_comparison: {variants: [mean3, per_year, stack3], n_estimators: 100}
+  exclude_change: true                    # site-years flagged as change are excluded (paper §2.2)
+  translation:   # GLanCE → hierarchy attribute (null = site not used for that node)
+    land_type: {L1: {1: water, 2: snow_ice, 4: barren, 3: vegetated, 5: vegetated, 6: vegetated, 7: vegetated}}
+    canopy_ground: {trees_by_Veg_Density: {3: tree_dense, 2: tree_open, 1: tree_sparse},
+                    shrub_or_herbaceous: groundcover_dense_unless_Veg_Density_1}
+    leaf_phenology: {L2: {8: evergreen, 7: deciduous, 9: mixed}, Leaf_Type: {1: broadleaf, 2: needleleaf, 3: mixed}}
+    hydrology: {Veg_Modifier_contains: Wetland}
+    land_use:  {L2_12_or_Veg_Modifier_Cropland: croplands}
+    urban:     {L1: {3: urban}}
+
+
+# ---- Step 3: priors (paper §2.3) — previous collection as the paper did (C5 for C6; here C6 for C6.1) ----------
+priors:
+  combine: multiply                        # paper: RF class-conditional probabilities × prior (Bayes' rule);
+                                           # run 1 (vcf) divided by the training class frequency first
+  previous_collection: MODIS/006/MCD12Q1   # C5 (MODIS/051) is no longer in Earth Engine
+  years: [2001, 2010]                      # prior years (paper: C5, years not stated; VCF prior uses 2000–2010)
+  window_m: 12000                          # 12 km × 12 km moving window (paper, annual/perennial + wetlands);
+                                           # also used for land type (window not stated)
+  water_mask: MODIS/006/MOD44W             # land type: water fraction at the pixel (paper: C6 MOD44W)
+  water_years: [2000, 2015]
+  climate: WORLDCLIM/V1/BIO                # leaf type / phenology prior: RF on 19 bioclimatic variables
+  leaf_training_bbox: [-82, -19, -66, 13]  # regional sample of previous-collection forest pixels (paper: global)
+  leaf_points_per_class: 3000
+  leaf_trees: 200
+  canopy_ground: {source: MOD44B VCF multi-year mean, years: [2000, 2010]}   # as run 1 (vcf_prior step)
+  urban_base_year: 2001                    # paper: 2001-era urban mask of the previous collection as base layer
+  urban_builtup: JRC/GHSL/P2023A/GHS_BUILT_S   # substitute for Mertes et al. (2015), not in Earth Engine
+  urban_epochs: [2000, 2005, 2010, 2015, 2020] # nearest epoch to each map year
+  urban_bins: [0, 0.01, 0.05, 0.1, 0.2, 0.35, 0.5, 1.01]   # built-up fraction bins for P(urban | bin)
+  croplands: none                          # Ramankutty et al. (2008) intensity: not available; land-use window
+                                           # frequencies (LCCS2 36) carry the cropland information instead
+  minimum_probability: 0.05                # Fig. S3 caption
+
+# ---- Step 4: HMM (Abercrombie & Friedl 2016) + LCCS → IGBP ------------------------------------------------------
+hmm: {method: forward-backward on annual posteriors, per hierarchy node, matrix: bu_mtlchmm, transition_prior: 0.1,
+      min_valid_dates: 5, min_valid_window_dates: 5}
+      # bu_mtlchmm: off-diagonal = transition_prior, diagonal = 1 − transition_prior, rows renormalised, as in
+      # github.com/BU-LCSC/mtlchmm (port of Abercrombie's code); value used in production not printed in the paper
+crosswalk: bridge_lc.data.modis_lc.lccs_to_igbp
+official_maps_dir: data/processed/exp007/maps   # official MCD12Q1 on the same grid, shared with run 1
+
+compare:
+  official: MODIS/061/MCD12Q1
+  references: [GLanCE points (EXP006), national maps (EXP006 groups)]
+
+glaciers:
+  worldcover: {2020: ESA/WorldCover/v100}
+  map_year: {2020: 2020}
+  snow_class: 70
+  glacier_pct: 50
+  min_elevation_m: 4300
+  dem: data/processed/exp006/dem_0p0025.tif
+  worldcover_dir: data/processed/exp007/maps   # WorldCover fraction computed in run 1 (same grid)
+  compare_maps:
+    official: data/processed/exp007/maps/official_LC_Type1_{year}.tif
+    run1 no prior: data/processed/exp007/maps/exp007_LC_Type1_{year}.tif
+    run1 vcf: data/processed/exp007/maps/exp007vcf_LC_Type1_{year}.tif
+    run2 no prior: data/processed/exp007b/maps/exp007b_noprior_LC_Type1_{year}.tif
+    run2 priors: data/processed/exp007b/maps/exp007b_priors_LC_Type1_{year}.tif
