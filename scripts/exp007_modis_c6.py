@@ -814,7 +814,7 @@ def load_priors(cfg: dict) -> dict:
         order = [list(z["classes"]).index(c) for c in NODES[node]]
         arr = z["prior"][order].astype("float32") / 100  # (K, H, W)
         out[node] = lambda r, c, ys, arr=arr: np.moveaxis(arr[:, r, c], 0, -1)[:, None, :]
-    # canopy / ground cover: P(class | VCF tree bin, non-vegetated bin) from the training labels (vcf_prior step)
+    # canopy / ground cover: P(class | VCF tree bin, non-veg bin) from training labels (vcf_prior step)
     pr = np.load(cfg["out"] / "models" / "canopy_prior.npz")
     vz = np.load(cfg["out"] / "vcf_mean_zone.npz")
     tb = np.clip(np.digitize(np.nan_to_num(vz["tree"], nan=0), VCF_TREE_BINS) - 1, 0, len(VCF_TREE_BINS) - 2)
@@ -1361,7 +1361,7 @@ def step_glaciers(cfg: dict) -> None:
 
 
 def fetch_grid(ee, cfg: dict, img, bands: list[str], tile: int = 512, workers: int = 6):
-    """Multi-band Earth Engine image → float32 arrays (len(bands), H, W) on the 1/240° grid (NaN outside zone)."""
+    """Multi-band Earth Engine image → float32 arrays (len(bands), H, W), 1/240° grid, NaN outside zone."""
     import io
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1429,7 +1429,7 @@ def window_frequencies(ee, cfg: dict, layer: str, groups: dict[str, list[int]]):
 
 
 def step_priors(cfg: dict) -> None:
-    """Run 2 priors (paper §2.3) from the previous MODIS collection → <out>/priors/*.npz, uint8 % on the grid."""
+    """Run 2 priors (paper §2.3) from the previous MODIS collection → <out>/priors/*.npz (uint8 %)."""
     import numpy as np
     import pandas as pd
 
@@ -1568,6 +1568,7 @@ def step_priors(cfg: dict) -> None:
                     ]
             pd.DataFrame(rows).to_parquet(spath)
         gs = pd.read_parquet(spath)
+        gs = gs.rename(columns={"first": "built"})  # single-band reduceRegions names the output "first"
         sy, lab, _ = training_table(cfg)
         ep = np.array(pr["urban_epochs"])
         sy = sy.assign(epoch=ep[np.abs(sy.year.to_numpy()[:, None] - ep[None]).argmin(1)])
@@ -1578,6 +1579,7 @@ def step_priors(cfg: dict) -> None:
             [d.urban[b == k].mean() if (b == k).sum() >= 20 else np.nan for k in range(len(bins) - 1)]
         )
         p_u = pd.Series(p_u).ffill().bfill().to_numpy()
+        tpath.parent.mkdir(parents=True, exist_ok=True)
         np.savez(tpath, bins=bins, p_urban=p_u, n=np.bincount(b, minlength=len(bins) - 1))
         print(
             f"  P(urban | built-up bin {bins.tolist()}): {np.round(p_u, 3).tolist()}, "
