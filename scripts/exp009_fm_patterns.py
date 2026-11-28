@@ -227,6 +227,63 @@ def earthdata_auth() -> None:
     )
 
 
+class EarthdataSigner:
+    """``patch_url`` for odc.stac: LP DAAC href → signed CloudFront URL that GDAL reads without a login.
+
+    The Earthdata login (netrc) runs in ``requests``, which follows the URS OAuth redirects reliably;
+    GDAL's own netrc handling returned the login page instead of the COG on Colab (GDAL 3.12, 2026-11-28)
+    while working on the Mac (GDAL 3.10). Signed URLs are valid for hours; they are cached and renewed
+    after ``ttl_s``."""
+
+    def __init__(self, ttl_s: float = 3600.0):
+        import threading
+
+        import requests
+
+        self.session = requests.Session()  # trust_env → ~/.netrc on every redirect host (urs.earthdata...)
+        self.cache: dict[str, tuple[float, str]] = {}
+        self.ttl_s = ttl_s
+        self.lock = threading.Lock()
+
+    def __call__(self, href: str) -> str:
+        if not href.startswith("https://data.lpdaac.earthdatacloud.nasa.gov/"):
+            return href
+        now = time.time()
+        with self.lock:
+            hit = self.cache.get(href)
+            if hit and now - hit[0] < self.ttl_s:
+                return hit[1]
+        for a in range(4):
+            try:
+                r = self.session.get(href, headers={"Range": "bytes=0-0"}, stream=True, timeout=60)
+                r.close()
+                if r.status_code in (200, 206):
+                    with self.lock:
+                        self.cache[href] = (now, r.url)
+                    return r.url
+            except Exception:
+                pass
+            time.sleep(5 * (a + 1))
+        return href  # unsigned: the read fails and is skipped (fail_on_error=False)
+
+    def presign(self, hrefs: list[str], workers: int = 16) -> None:
+        """Sign many hrefs in parallel (≈ 2 s each), so the sequential ``patch_url`` calls hit the cache."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(workers) as ex:
+            list(ex.map(self, hrefs))
+
+
+_SIGNER: EarthdataSigner | None = None
+
+
+def earthdata_signer() -> EarthdataSigner:
+    global _SIGNER
+    if _SIGNER is None:
+        _SIGNER = EarthdataSigner()
+    return _SIGNER
+
+
 def search_items(cfg: dict, source: str, bbox, start: str, end: str) -> list:
     """STAC items of one season: HLS L30 + S30 (NASA CMR) or Sentinel-2 L2A (Planetary Computer)."""
     from pystac_client import Client
@@ -282,14 +339,17 @@ def load_hls_block(cfg: dict, items: list, box):
         if not its:
             continue
         m = HLS_BANDS[product]
+        bands = [m[b] for b in h["bands"]] + ["Fmask"]
+        earthdata_signer().presign([it.assets[b].href for it in its for b in bands if b in it.assets])
         ds = load(
             its,
-            bands=[m[b] for b in h["bands"]] + ["Fmask"],
+            bands=bands,
             geobox=box,
             groupby="id",
             pool=16,
             fail_on_error=False,
             nodata=cfg["imagery"]["fill"],
+            patch_url=earthdata_signer(),
         )
         fm = ds["Fmask"].values
         ok = ((fm.astype("int32") & bad) == 0) & (fm != 255)
