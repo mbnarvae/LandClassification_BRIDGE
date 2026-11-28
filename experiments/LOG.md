@@ -3,6 +3,26 @@
 Human-readable summary of experiments (manual and autoresearch). Newest first.
 Per-run numbers live in `autoresearch/results.tsv`; keep this file to conclusions and decisions.
 
+## 2026-11-28 — exp007b_modis_c6_faithful: run 2, closer to the paper (diagnostic, not yet reviewed)
+- Run 1 kept as it was (git tag `exp007-r1`, outputs in `data/processed/exp007`). Run 2 config:
+  `experiments/exp007b_modis_c6_faithful/experiment.yaml`; outputs `data/processed/exp007b`.
+- Changes vs run 1: 2001–2020 instead of 2016–2020; weighted Whittaker over a 3-year window (λ = 1);
+  QA mask in training and zone; per-year training rows; priors (land type + MOD44W, land use / wetland
+  windows, WorldClim leaf type, VCF canopy, GHSL urban + C6 2001 urban base); HMM matrix as in BU-LCSC
+  mtlchmm (p = 0.1).
+- Numbers (LC_Type1, vs official): agreement 0.661 no prior / 0.704 priors (run 1: 0.654). Year-to-year
+  stability 0.979 / 0.988 (official 0.953). 2018 area: cropland 0.9 % with priors (5.6 % without; official
+  1.1 %), urban 0.7 % (2.3 % without; official 0.6 %). Savanna + woody savanna still ≈ 0 % (official 19.7 %),
+  as in run 1 without VCF tree labels.
+- Training-row CV (100 trees): stack3 ≥ per_year ≥ mean3 on every node; largest gaps leaf_phenology
+  0.598 / 0.607 / 0.618 and land_use_grass 0.823 / 0.831 / 0.839.
+- Glaciers (WorldCover 2020, recall at ≥ 50 % snow): official 0.435, run 1 0.276, run 2 no prior 0.018,
+  run 2 priors 0.002. Pre-HMM P(snow) at glacier pixels 0.13 (run 1 0.29). Test with run-2 zone features:
+  run-1 training set-up (3-year means, 2016–2020, 27 snow rows) → 38 % of glacier pixels snow; per-year or
+  2001–2020 rows → 5–9 %. Same 9 STEP snow sites in both runs: run 1's glacier result depends on that set-up,
+  and no reading of the paper fixes it with 9 sites.
+- Figures: `scripts/fig_exp007_maps.py --config experiments/exp007b_modis_c6_faithful/experiment.yaml`.
+
 ## 2026-11-21 — exp008_reference_patterns: paper figures and tables (diagnostic)
 - Every source on its own (no overrides between maps), national maps compared with MCD12Q1 of the same year
   (2001–2025 downloaded as needed), wetlands by polygon area; adds the Noah-MP static land-cover products

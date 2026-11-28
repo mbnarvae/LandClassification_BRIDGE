@@ -128,3 +128,25 @@ glaciers:
     run1 vcf: data/processed/exp007/maps/exp007vcf_LC_Type1_{year}.tif
     run2 no prior: data/processed/exp007b/maps/exp007b_noprior_LC_Type1_{year}.tif
     run2 priors: data/processed/exp007b/maps/exp007b_priors_LC_Type1_{year}.tif
+
+# Map figures (scripts/fig_exp007_maps.py --config <this file>); same layout as run 1, run-2 maps added
+map_figures:
+  year: 2018
+  maps_dir: data/processed/exp007b/maps
+  official_maps_dir: data/processed/exp007/maps
+  output_dir: data/processed/exp007b/figures
+  prefix: fig_exp007b_maps
+  runs:                                    # map file prefix → panel title, or {title, path template}
+    run1: {title: "Run 1: no prior", path: "data/processed/exp007/maps/exp007_LC_Type1_{year}.tif"}
+    exp007b_noprior: "Run 2: no prior"
+    exp007b_priors: "Run 2: priors"
+  diff_run: exp007b_priors
+  diff_title: "Official vs run 2 priors"
+  zone_downsample: 4
+  dem: data/processed/exp006/dem_0p0025.tif
+  contours_m: [3000, 3500, 4000]
+  countries: ~/Documents/NoahMP_static_data/analysis/ne_10m_countries.geojson
+  sites:
+    antisana: {name: Antisana, bbox: [-78.784, -0.759, -77.809, -0.039]}
+    zhurucay: {name: Zhurucay, bbox: [-79.357, -3.426, -78.684, -2.963]}
+  paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper

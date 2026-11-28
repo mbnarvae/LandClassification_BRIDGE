@@ -53,11 +53,13 @@ DIFF = {
 }
 
 
-def load_cfg() -> dict:
-    with open(CFG_PATH) as f:
+def load_cfg(path: Path | None = None) -> dict:
+    with open(path or CFG_PATH) as f:
         cfg = yaml.safe_load(f)
     m = cfg["map_figures"]
     m["maps"] = REPO_ROOT / m["maps_dir"]
+    m["official"] = REPO_ROOT / m.get("official_maps_dir", m["maps_dir"])
+    m.setdefault("prefix", "fig_exp007_maps")
     m["out"] = REPO_ROOT / m["output_dir"]
     m["out"].mkdir(parents=True, exist_ok=True)
     return m
@@ -165,10 +167,20 @@ def style():
 
 
 def paths(cfg, year):
-    out = {"Official MCD12Q1": cfg["maps"] / f"official_LC_Type1_{year}.tif"}
-    for run, label in cfg["runs"].items():
-        out[label] = cfg["maps"] / f"{run}_LC_Type1_{year}.tif"
+    """Panel title → map path. ``runs`` values: a title (map ``<maps_dir>/<key>_LC_Type1_<year>.tif``) or
+    {title, path} with ``path`` a repo-relative template containing {year} (maps of other runs)."""
+    out = {"Official MCD12Q1": cfg["official"] / f"official_LC_Type1_{year}.tif"}
+    for run, v in cfg["runs"].items():
+        if isinstance(v, dict):
+            out[v["title"]] = REPO_ROOT / v["path"].format(year=year)
+        else:
+            out[v] = cfg["maps"] / f"{run}_LC_Type1_{year}.tif"
     return out
+
+
+def title(cfg, run: str) -> str:
+    v = cfg["runs"][run]
+    return v["title"] if isinstance(v, dict) else v
 
 
 def fig_zone(cfg: dict, year: int):
@@ -180,7 +192,7 @@ def fig_zone(cfg: dict, year: int):
         a, ext = read(p)
         arrs[k] = block_mode(a, f)
     off = arrs["Official MCD12Q1"]
-    ref_run = cfg["runs"][cfg["diff_run"]]
+    ref_run = title(cfg, cfg["diff_run"])
     d = diff_class(off, arrs[ref_run])
     n = len(arrs) + 1
     fig, axs = plt.subplots(1, n, figsize=(7.4, 3.5), sharey=True, gridspec_kw={"wspace": 0.05})
@@ -193,7 +205,7 @@ def fig_zone(cfg: dict, year: int):
     show(axs[-1], d, ext, DIFF)
     valid = d != 255
     share = {c: float((d[valid] == c).mean()) for c in DIFF}
-    axs[-1].set_title("Official vs no prior", fontsize=7.2, color=INK)
+    axs[-1].set_title(cfg.get("diff_title", "Official vs no prior"), fontsize=7.2, color=INK)
     for ax in axs:
         borders(ax, cfg, ext)
         ax.tick_params(labelsize=6)
@@ -281,17 +293,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--year", type=int, default=None)
     ap.add_argument("--export", action="store_true")
+    ap.add_argument("--config", type=Path, default=None, help="experiment yaml with a map_figures section")
     args = ap.parse_args()
-    cfg = load_cfg()
+    cfg = load_cfg(args.config)
     year = args.year or cfg["year"]
     out = []
     fig, share = fig_zone(cfg, year)
-    out.append(f"fig_exp007_maps_zone_{year}")
+    out.append(f"{cfg['prefix']}_zone_{year}")
     fig.savefig(cfg["out"] / f"{out[-1]}.png", dpi=300)
     fig.savefig(cfg["out"] / f"{out[-1]}.pdf", dpi=300)
     print("disagreement shares (display grid):", {DIFF[k][0]: round(v, 3) for k, v in share.items()})
     fig = fig_sites(cfg, year)
-    out.append(f"fig_exp007_maps_sites_{year}")
+    out.append(f"{cfg['prefix']}_sites_{year}")
     fig.savefig(cfg["out"] / f"{out[-1]}.png", dpi=300)
     fig.savefig(cfg["out"] / f"{out[-1]}.pdf", dpi=300)
     print("wrote", out)
