@@ -1,0 +1,157 @@
+# EXP009 — what do FROZEN foundation models see in the Andes, compared with (a) official national maps and
+# (b) MODIS IGBP, official MCD12Q1 and our rebuilds (EXP007 run 1, EXP007b run 2)?
+# Questions:
+#   1. Is the unsupervised structure of each encoder closer to the national ecosystem / land-cover maps or to IGBP?
+#   2. Where official MCD12Q1 and the rebuild disagree (grassland ↔ savanna, forest ↔ non-forest, other), do the
+#      encoder's groups side with the official class or with the rebuilt class? (lean index, see `analysis`)
+# Diagnostic: patterns, not accuracy. No training of any kind (frozen encoders, k-means).
+# Read by scripts/exp009_fm_patterns.py. Mac: sites, refs, fine_refs (national shapefiles, MODIS maps); Colab
+# (colab/exp009_fm_patterns.ipynb): imagery, embeddings, analysis. Outputs → data/processed/exp009 (git-ignored).
+id: exp009_fm_patterns_andes
+data_root: ~/Documents/Analisis_NoahMP/Organized_Database
+output_dir: data/processed/exp009
+year: 2020          # both MODIS rebuilds exist, WorldCover 2020, HLS with Landsat 8 + Sentinel-2
+
+# ---- Sites ------------------------------------------------------------------------------------------------------
+# Two test sites (EXP003 rectangles) + five west–east transects across the ≥ 1500 m zone. Transects are 448 px
+# (2 tiles of 224 px, 13.44 km) tall, centred on `lat`; `lon` = west and east ends (zone edges at that latitude,
+# from the EXP007 grid). Latitudes chosen from the official-vs-rebuild disagreement profile (2020, run 2 priors):
+#   5.0° N  Colombia, Cordilleras Central + Oriental: grassland↔savanna 0.45, forest↔non-forest 0.32
+#   1.5° S  Ecuador, Chimborazo – Sangay: grassland↔savanna 0.40, other 0.11 (glaciers)
+#   6.5° S  northern Peru, jalca (Cajamarca – Amazonas): grassland↔savanna 0.29
+#  11.5° S  central Peru, puna (Junín): 87 % same class (contrast: where the two maps agree)
+#  15.5° S  southern Peru, puna / bofedales / glaciers (Arequipa – Puno): other 0.19, no savanna disagreement
+# Each site uses its own UTM zone (from its centre); grids are aligned to 480 m so the HLS (30 m), Sentinel-2
+# (10 m) and patch (480 m) grids nest exactly.
+sites:
+  - {id: ec_antisana, kind: site, bbox: [-78.784, -0.759, -77.809, -0.039]}
+  - {id: ec_zhurucay, kind: site, bbox: [-79.357, -3.426, -78.684, -2.963]}
+  - {id: col_5n, kind: transect, lat: 5.0, lon: [-76.30, -72.80]}
+  - {id: ecu_1s5, kind: transect, lat: -1.5, lon: [-79.30, -78.10]}
+  - {id: per_6s5, kind: transect, lat: -6.5, lon: [-79.45, -75.95]}
+  - {id: per_11s5, kind: transect, lat: -11.5, lon: [-76.95, -73.50]}
+  - {id: per_15s5, kind: transect, lat: -15.5, lon: [-74.50, -69.30]}
+transect_height_px: 448
+patch_px: 16          # 16 × 30 m = 480 m, one feature per patch (EXP004 protocol)
+min_elevation_m: 1500
+dem: data/processed/exp006/dem_0p0025.tif
+
+# ---- Imagery (STAC, built on Colab; no Earth Engine, decided 2026-11-28) -------------------------------------
+# Seasonal medians computed block by block: for each block of the site grid only the granules whose footprint
+# intersects it are read (window reads of the cloud-optimised GeoTIFFs), clouds masked, per-pixel median.
+# Blocks without zone patches (HLS) / high-Andes patches (Sentinel-2) are skipped; resumable (<file>.done).
+imagery: {fill: -9999, block_px: 1024}
+hls:   # NASA CMR (LP DAAC), Earthdata token (Colab secret EARTHDATA_TOKEN, or EARTHDATA_USERNAME / _PASSWORD)
+  stac_collections: {L30: HLSL30_2.0, S30: HLSS30_2.0}
+  bands: [BLUE, GREEN, RED, NIR_NARROW, SWIR_1, SWIR_2]
+  fmask_bad_bits: [1, 2, 3]            # cloud, adjacent to cloud/shadow, shadow (= bridge_lc.data.composites)
+  max_scene_cloud_pct: 80              # as EXP003
+  seasons: {dry: ["06-01", "09-30"], wet: ["12-01", "03-31"]}   # wet: Dec (year − 1) → Mar (year)
+  resolution_m: 30
+# Sentinel-2 L2A for OlmoEarth (12 bands at 10 m, OlmoEarth band order), Microsoft Planetary Computer (no account).
+# Whole zone, like HLS (~18 GB uncompressed in total; Drive has ~2 TB), one file per site.
+s2:
+  stac_collection: sentinel-2-l2a
+  bands: [B02, B03, B04, B08, B05, B06, B07, B8A, B11, B12, B01, B09]   # = OlmoEarth S2_L2A_BANDS order
+  scl_keep: [2, 4, 5, 6, 7, 11]   # dark / topographic shadow, vegetation, bare, water, unclassified, snow;
+                                  # drops saturated (1), cloud shadow (3), clouds (8, 9), cirrus (10)
+  max_scene_cloud_pct: 80
+  max_scenes_per_block: 20        # least cloudy scenes per season and block (keeps reads bounded)
+  resolution_m: 10
+  sites: all
+
+# ---- References on the 480 m patch grid (patch centres) --------------------------------------------------------
+references:
+  modis:   # 1/240° grids from EXP007 / EXP007b; sampled at the patch centre (pixel ≈ patch: 463 vs 480 m)
+    igbp_official: data/processed/exp007/maps/official_LC_Type1_{year}.tif
+    igbp_run1: data/processed/exp007/maps/exp007_LC_Type1_{year}.tif
+    igbp_run2: data/processed/exp007b/maps/exp007b_noprior_LC_Type1_{year}.tif
+    igbp_run2p: data/processed/exp007b/maps/exp007b_priors_LC_Type1_{year}.tif
+  disagreement:   # official vs each rebuild, types as in the EXP007 map figures
+    run1: [igbp_official, igbp_run1]
+    run2p: [igbp_official, igbp_run2p]
+  worldcover:   # ESA WorldCover 2020 (v100), Planetary Computer, read at 10 m on each site grid
+    stac_collection: esa-worldcover
+    datetime: "2020-01-01/2020-12-31"
+    resolution_m: 10
+    snow_class: 70
+    tree_class: 10
+  national:   # EXP006 sources, grouping rules and precedence (label_groups.yaml), at the patch centre
+    exp006_config: experiments/exp006_glance_andes/experiment.yaml
+    compare_edition: {ECU: 2020, COL: 2018, PER: 2015}   # land-cover edition closest to 2020 per country
+
+# ---- Encoders ---------------------------------------------------------------------------------------------------
+# env: which Python environment runs the model (Colab: one virtualenv each, see the notebook).
+models:
+  main:   # .venv / Colab main env, terratorch 1.2.11, HLS input
+    - prithvi_eo2_300_tl
+    - prithvi_eo2_600_tl
+    - terramind_v1_small
+    - terramind_v1_base
+    - dofa_base
+    - dofa_large
+    - satlas_swin_b_landsat      # reference encoders: own pretraining scaling differs (HLS statistics used)
+    - ssl4eol_resnet50
+  thor:   # .venv-thor, terratorch 1.2.5 + thor_terratorch_ext, HLS input, THOR pretraining statistics
+    - thor_v1_base
+  olmoearth:   # .venv-olmoearth, olmoearth-pretrain 0.1.2, Sentinel-2 L2A input
+    - olmoearth_v1_2_base
+olmoearth:
+  olmoearth_v1_2_base: {model_id: OlmoEarth-v1_2-Base, patch_size: 8, out_patch: 48}
+  # v1.3 Base is downloaded but does not load with olmoearth-pretrain 0.1.2 (newest on PyPI, 2026-11-28)
+  dates: [[15, 6, 2020], [15, 0, 2020]]   # (day, month 0–11, year): mid dry season, mid wet season
+embedding:
+  tile: 224          # HLS encoders (OlmoEarth: 192 px at 10 m = 4 × 4 patches)
+  tile_olmoearth: 192
+  batch_size: 8
+  amp: false
+
+# ---- Analysis ---------------------------------------------------------------------------------------------------
+analysis:
+  min_valid_frac: 0.8      # patch ≥ 80 % cloud-free in both seasons
+  pca_dims: 64             # per model and layer, fitted on all sites together
+  k: [16, 32, 64]          # k-means on all sites together → clusters mean the same thing in every transect
+  seed: 42
+  references: [grp_nat, grp_eco, grp_lc, worldcover, igbp_official, igbp_run1, igbp_run2, igbp_run2p]
+  # Lean index on disagreement patches (official ≠ rebuild). Each cluster's meaning is learned ONLY from patches
+  # where the two IGBP maps agree, as lift = P(class | cluster) / P(class) (+1 smoothing), so common classes do
+  # not win by prevalence. A disagreement patch in cluster c scores log2 lift(official class) − log2
+  # lift(rebuilt class); lean = mean, by disagreement type (+ official, − rebuild).
+  # Built-in limit (seen in the 2026-11-28 test): a class the rebuild hardly maps (savanna) has almost no
+  # agreement patches, so its pairs cannot be scored; they are reported as n_disagree − n_scored, not guessed.
+  lean_pairs: [run1, run2p]
+  min_agree_patches: 20         # clusters with fewer agreement patches give no score
+  min_class_agree_patches: 50   # classes with fewer agreement patches (all clusters) are not scored
+
+# ---- 120 m stage: high Andes, sub-classes (decided 2026-11-28) --------------------------------------------------
+# Goal: patterns finer than the 480 m patch inside páramo / puna (e.g. bofedal, wet / flooded páramo, shrub páramo
+# with Chuquiraga) to decide later which sub-classes the final legend should carry. No classes are imposed here:
+# fine clusters are profiled against every reference and the user decides.
+# HLS encoders: EXP005 sliding window (each cell still describes a 480 m window, now centred on its own 120 m
+# cell, so small wetlands are not split by patch borders); PCA fitted on the 480 m embeddings (same tokens).
+# OlmoEarth: native 10 m input, patch size 4 (40 m tokens), pooled 3 × 3 → the same 120 m cells.
+fine:
+  min_elevation_m: 3000    # segments = runs of patch columns holding patches ≥ this elevation
+  margin_patches: 2        # added on each side of a segment
+  cell_min_elevation_m: 2800   # cells kept for references / atlas: páramo, puna and their lower edge
+  merge_gap_patches: 14    # segments closer than this (6.7 km) are merged
+  stride: 4                # px between cells: 4 × 30 m = 120 m (16 encoder passes per tile)
+  pca_dims: 64
+  min_valid_frac: 0.8
+  olmoearth: {patch_size: 4, out_patch: 12, tile: 96}   # 40 m tokens; 12 px at 10 m = 120 m cell
+  models:                  # all by default; drop the slowest if Colab time runs short (see dense_timing.csv)
+    main: [prithvi_eo2_300_tl, prithvi_eo2_600_tl, terramind_v1_small, terramind_v1_base, dofa_base, dofa_large,
+           satlas_swin_b_landsat, ssl4eol_resnet50]
+    thor: [thor_v1_base]
+    olmoearth: [olmoearth_v1_2_base]
+  worldcover_classes: {10: tree, 20: shrub, 30: grass, 40: crop, 50: built, 60: bare, 70: snow, 80: water,
+                       90: herb_wetland, 95: mangrove, 100: moss_lichen}
+atlas:
+  k_fine: 100              # fine clusters per encoder; the Ward tree gives every coarser level from the same run
+  n_init: 3
+  iters: 100
+  seed: 42
+  levels: [8, 16, 32]      # tree cuts reported next to the fine clusters
+  # páramo / puna / wetland cells: which fine clusters split them, and which are enriched in wetland references
+  high_andean_groups: [paramo, puna, wetland]
+  wetland_refs: [bofedal_inv, wet_flag, wc_herb_wetland]   # enrichment = share in cluster / share in all cells

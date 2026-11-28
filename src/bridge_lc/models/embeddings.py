@@ -1,4 +1,4 @@
-"""Frozen patch embeddings from several foundation models on the same HLS tiles (EXP004).
+"""Frozen patch embeddings from several foundation models on the same HLS tiles (EXP004, EXP009).
 
 Every model sees the same input — HLS v2, 6 bands, 2 seasonal frames, 224 px tiles — and returns, for each
 requested layer, one feature vector per 16×16-pixel patch (14×14 grid per tile, 480 m at 30 m pixels), so
@@ -38,7 +38,22 @@ EMBED_SPECS: dict[str, dict] = {
     "dofa_large": {"backbone": "dofa_large_patch16_224", "kind": "vit_cls", "layers": [11, 23]},
     "satlas_swin_b_landsat": {"backbone": "satlas_swin_b_landsat_mi_ms", "kind": "hwc", "layers": [5, 7]},
     "ssl4eol_resnet50": {"backbone": "ssl4eol_resnet50_landsat_oli_sr_moco", "kind": "chw", "layers": [3, 4]},
+    # THOR (EXP009): separate environment (.venv-thor, terratorch 1.2.5 + thor_terratorch_ext). HLS bands are
+    # mapped by the extension to S2 Blue, Green, Red, B8A, SWIR1, SWIR2; THOR resamples the 6720 m chip to its
+    # 10 m grid, so 16-px patches give a 42×42 map per tile, average-pooled to the 14×14 grid.
+    "thor_v1_base": {
+        "backbone": "thor_v1_base",
+        "kind": "chw",
+        "layers": [5, 11],
+        "import": "thor_terratorch_ext",
+        "build": {"ground_cover": 6720, "patch_sizes": 16, "merge_method": "mean"},
+    },
 }
+# THOR pretraining statistics (reflectance ×10000) for S2 Blue, Green, Red, RE4 (B8A), SWIR1, SWIR2,
+# copied from thor_terratorch_ext/models/backbones/thor_vit.py (THOR_NORMALIZATION_PARAMS, v0.3.0).
+THOR_MEAN = np.array([1766.20, 1959.23, 2139.48, 3209.93, 2215.50, 1757.72], "float32")
+THOR_STD = np.array([2645.20, 2529.49, 2591.80, 2232.74, 1716.06, 1562.23], "float32")
+EMBED_SPECS["thor_v1_base"]["norm"] = "thor"
 for _name, _spec in EMBED_SPECS.items():
     _spec.setdefault("norm", "terramind" if _spec["kind"] == "terramind" else "prithvi")
 
@@ -54,6 +69,8 @@ DEFAULT_MODELS = [
 
 def norm_stats(name: str, bands: list[str] = HLS_BANDS) -> tuple[np.ndarray, np.ndarray]:
     """Per-band mean and std (reflectance ×10000) used to standardise the input of ``name``."""
+    if EMBED_SPECS[name]["norm"] == "thor":
+        return THOR_MEAN.copy(), THOR_STD.copy()
     if EMBED_SPECS[name]["norm"] == "terramind":
         from terratorch.models.backbones.terramind.model.terramind_register import (
             PRETRAINED_BANDS,
@@ -117,12 +134,16 @@ class PatchEmbedder:
         self.name, self.spec, self.n_frames, self.device = name, EMBED_SPECS[name], n_frames, device
         self.layers = list(self.spec["layers"])
         kind, bb = self.spec["kind"], self.spec["backbone"]
+        if "import" in self.spec:  # backbones registered by an extension package (THOR)
+            import importlib
+
+            importlib.import_module(self.spec["import"])
         if kind == "prithvi":
             kw = {"num_frames": n_frames, "bands": list(bands), "coords_encoding": []}
         elif kind == "terramind":
             kw = {"modalities": ["S2L2A"], "bands": {"S2L2A": list(bands)}}
         else:
-            kw = {"model_bands": list(bands), "out_indices": self.layers}
+            kw = {"model_bands": list(bands), "out_indices": self.layers, **self.spec.get("build", {})}
         self.model = BACKBONE_REGISTRY.build(bb, pretrained=pretrained, **kw).eval().to(device)
         for p in self.model.parameters():
             p.requires_grad = False
@@ -158,6 +179,93 @@ class PatchEmbedder:
                 g = g.reshape(B, T, grid, grid, -1).mean(1)
             res[ly] = g
         return res
+
+
+class OlmoEarthEmbedder:
+    """Frozen OlmoEarth (EXP009): ``(B, 12, T, H, W)`` Sentinel-2 L2A ×10000 → ``{"last": (B, g, g, D)}``.
+
+    Runs only in the OlmoEarth environment (``.venv-olmoearth``). The ``bridge_lc.models.olmoearth`` wrapper
+    normalises with the package's own statistics and returns the last-layer tokens (every ``patch_size`` px,
+    band-set tokens averaged, frames stacked on the channel axis); here the frames are averaged like the other
+    single-image encoders and the token map is average-pooled to one feature per ``out_patch`` px (48 px at
+    10 m = 480 m, the HLS patch). Missing pixels must be filled before the call (``standardise``).
+    """
+
+    kind = "olmoearth"
+
+    def __init__(self, name: str, n_frames: int = 2, dates=None, device: str = "cpu", **spec):
+        from bridge_lc.models.olmoearth import build_backbone
+
+        self.name, self.device, self.n_frames = name, device, n_frames
+        self.spec = {"model_id": "OlmoEarth-v1_2-Base", "patch_size": 8, "out_patch": 48} | spec
+        self.layers = ["last"]
+        self.model = (
+            build_backbone(
+                model_id=self.spec["model_id"],
+                model_path=self.spec.get("model_path"),
+                patch_size=self.spec["patch_size"],
+                dates=dates,
+                num_frames=n_frames,
+            )
+            .eval()
+            .to(device)
+        )
+        for p in self.model.parameters():
+            p.requires_grad = False
+
+    @staticmethod
+    def standardise(x: np.ndarray, fill: float) -> np.ndarray:
+        """``(C, T, H, W)`` raw reflectance; ``fill`` pixels → median of valid pixels (band, frame)."""
+        x = x.astype("float32")
+        for c in range(x.shape[0]):
+            for t in range(x.shape[1]):
+                bad = x[c, t] == fill
+                if bad.any():
+                    good = x[c, t][~bad]
+                    x[c, t][bad] = np.median(good) if good.size else 0.0
+        return x
+
+    def __call__(self, xb, amp: bool = False) -> dict:
+        import torch
+        import torch.nn.functional as F
+
+        B, C, T, H, W = xb.shape
+        grid = H // self.spec["out_patch"]
+        with torch.no_grad():
+            f = self.model(xb)[0].float()  # (B, T·D, h, w)
+        f = f.reshape(B, T, -1, f.shape[-2], f.shape[-1]).mean(1)
+        if f.device.type == "mps":
+            f = f.cpu()
+        return {"last": F.adaptive_avg_pool2d(f, grid).permute(0, 2, 3, 1)}
+
+
+def embed_raster(model, x: np.ndarray, valid: np.ndarray, tile: int, batch_size: int, patch: int, amp=False):
+    """Standardised ``(C, T, H, W)`` image → ``{layer: (gh, gw, D) f16}``, valid share per patch, tiles.
+
+    The image is padded to whole tiles (zeros = band mean after standardisation, as in EXP003/EXP004);
+    ``patch`` = image pixels per output feature (16 for HLS encoders, 48 for OlmoEarth at 10 m).
+    """
+    import torch
+
+    C, T, H, W = x.shape
+    Hp, Wp = int(np.ceil(H / tile)) * tile, int(np.ceil(W / tile)) * tile
+    gh, gw = Hp // patch, Wp // patch
+    x = np.pad(x, ((0, 0), (0, 0), (0, Hp - H), (0, Wp - W)))
+    valid = np.pad(valid, ((0, Hp - H), (0, Wp - W)))
+    tiles = [(i, j) for i in range(0, Hp, tile) for j in range(0, Wp, tile)]
+    dev = getattr(model, "device", "cpu")
+    feats: dict = {}
+    for b in range(0, len(tiles), batch_size):
+        batch = tiles[b : b + batch_size]
+        xb = torch.from_numpy(np.stack([x[:, :, i : i + tile, j : j + tile] for i, j in batch]))
+        for ly, f in model(xb.to(dev), amp=amp).items():
+            f = f.cpu().numpy().astype("float16")
+            if ly not in feats:
+                feats[ly] = np.zeros((gh, gw, f.shape[-1]), "float16")
+            for k, (i, j) in enumerate(batch):
+                feats[ly][i // patch : (i + tile) // patch, j // patch : (j + tile) // patch] = f[k]
+    vfrac = valid.reshape(gh, patch, gw, patch).mean(axis=(1, 3))
+    return feats, vfrac, len(tiles)
 
 
 def _selfcheck(names: list[str]) -> None:

@@ -35,4 +35,29 @@ def test_vit_cls_token_count_checked():
 def test_prithvi_norm_stats_match_hls_bands():
     mean, std = norm_stats("prithvi_eo2_300_tl")
     assert mean.shape == std.shape == (6,) and np.all(std > 0)
-    assert all(spec["norm"] in ("prithvi", "terramind") for spec in EMBED_SPECS.values())
+    assert all(spec["norm"] in ("prithvi", "terramind", "thor") for spec in EMBED_SPECS.values())
+
+
+def test_thor_norm_stats_are_hls_sized():
+    mean, std = norm_stats("thor_v1_base")
+    assert mean.shape == std.shape == (6,) and np.all(std > 0) and mean.max() < 10000
+
+
+def test_embed_raster_pads_to_tiles_and_places_patches():
+    from bridge_lc.models.embeddings import embed_raster
+
+    class Fake:  # one feature per 16-px patch = the patch mean of channel 0
+        device = "cpu"
+
+        def __call__(self, xb, amp=False):
+            B, C, T, H, W = xb.shape
+            m = xb[:, 0, 0].reshape(B, H // 16, 16, W // 16, 16).mean((2, 4))
+            return {"last": m[..., None]}
+
+    x = np.zeros((1, 1, 40, 70), "float32")
+    x[0, 0, 16:32, 48:64] = 1.0  # patch (1, 3)
+    valid = np.ones((40, 70), bool)
+    feats, vfrac, n = embed_raster(Fake(), x, valid, tile=32, batch_size=3, patch=16)
+    assert feats["last"].shape == (4, 6, 1) and vfrac.shape == (4, 6) and n == 2 * 3
+    assert feats["last"][1, 3, 0] == 1 and feats["last"].sum() == 1
+    assert vfrac[0, 0] == 1 and vfrac[3, 0] == 0  # padded rows have no valid pixels

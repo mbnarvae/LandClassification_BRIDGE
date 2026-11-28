@@ -38,6 +38,7 @@ geo = [
   "odc-stac>=0.3",
   "netCDF4>=1.6",
   "earthengine-api>=0.1.390",
+  "earthaccess>=0.9",
 ]
 fm = [
   "torch>=2.2",

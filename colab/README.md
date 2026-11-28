@@ -7,7 +7,22 @@ The whole frozen-FM pipeline (what runs where, inputs → outputs) is in `docs/s
 **One-time setup for every notebook:** on the Mac `bash colab/pack_inputs.sh`, then upload
 `data/colab/exp003_inputs.zip` to Google Drive → `MyDrive/BRIDGE_colab/exp003_inputs.zip`.
 
-## EXP005 — do frozen FMs detect páramo, bofedales and wetlands by themselves? (current)
+## EXP009 — frozen FMs vs national maps and MODIS IGBP (official vs rebuilt), Andes 2020 (current)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mbnarvae/LandClassification_BRIDGE/blob/glance-modis/colab/exp009_fm_patterns.ipynb)
+
+Ten frozen encoders (8 HLS encoders + THOR + OlmoEarth, three Python environments) on 2 test sites + 5 Andean
+transects. 480 m stage: clusters vs national ecosystem / land-cover maps, WorldCover and MODIS IGBP (official,
+run 1, run 2). 120 m stage (≥ 3000 m): fine clusters + Ward tree, profiled against every reference to decide
+páramo / puna sub-classes. No Earth Engine: imagery is built on Colab from STAC (HLS: NASA CMR, Earthdata login in
+Colab secrets; Sentinel-2 and WorldCover: Planetary Computer); everything is kept on Drive (`MyDrive/BRIDGE_colab/exp009/`).
+
+1. **Mac:** `python scripts/exp009_fm_patterns.py sites`, `refs`, `fine_refs`, `pack` → upload
+   `data/colab/exp009_inputs.zip` to `MyDrive/BRIDGE_colab/`.
+2. **Colab secrets:** `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD`.
+3. **Run all** (GPU runtime). Each step skips what is on Drive; model weights are cached on Drive.
+
+## EXP005 — do frozen FMs detect páramo, bofedales and wetlands by themselves?
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mbnarvae/LandClassification_BRIDGE/blob/colab-exp004/colab/exp005_dense_hier.ipynb)
 
