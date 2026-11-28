@@ -57,9 +57,9 @@ def smooth(series: np.ndarray, lam: float) -> np.ndarray:
 def whittaker_weighted(y: np.ndarray, lam: float, min_valid: int = 2) -> np.ndarray:
     """Weighted Whittaker smoother, vectorised over rows: solves (W + λ DᵀD) z = W y per row.
 
-    ``y``: (rows, dates) with NaN for missing dates (weight 0, so gaps are filled by the smoother itself, not by
-    prior linear interpolation). D = second differences, i.e. the discrete penalised smoothing spline (Eilers
-    2003). Banded Cholesky (bandwidth 2) run date by date for all rows at once. Rows with fewer than
+    ``y``: (rows, dates) with NaN for missing dates (weight 0, so gaps are filled by the smoother itself, not
+    by prior linear interpolation). D = second differences, i.e. the discrete penalised smoothing spline
+    (Eilers 2003). Banded Cholesky (bandwidth 2) run date by date for all rows at once. Rows with fewer than
     ``min_valid`` values → NaN.
     """
     y = np.asarray(y, float)
@@ -106,8 +106,8 @@ def whittaker_weighted(y: np.ndarray, lam: float, min_valid: int = 2) -> np.ndar
 
 
 def smooth_window(series: np.ndarray, lam: float, keep: slice | None = None) -> np.ndarray:
-    """(pixels, dates, bands) with NaN → weighted-Whittaker smoothed series; ``keep`` selects the dates returned
-    (e.g. the middle year of a 3-year window)."""
+    """(pixels, dates, bands) with NaN → weighted-Whittaker smoothed series; ``keep`` selects the dates
+    returned (e.g. the middle year of a 3-year window)."""
     P, T, B = series.shape
     out = np.empty_like(series, dtype=float)
     for k in range(B):
@@ -156,7 +156,7 @@ def annual_features_window(
 
 
 def features_from_smoothed(sm: np.ndarray, snow_ndsi: float = 0.4, snow_free_min: int = 10) -> np.ndarray:
-    """Smoothed (pixels, dates, 7) → 67 features (percentiles / std of snow-free dates if > ``snow_free_min``)."""
+    """Smoothed (pixels, dates, 7) → 67 features (percentiles / std of snow-free dates if > snow_free_min)."""
     series = sm
     idx = indices(sm)
     snow = idx[..., INDICES.index("NDSI")] > snow_ndsi
