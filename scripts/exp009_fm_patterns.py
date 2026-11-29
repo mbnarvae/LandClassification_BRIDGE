@@ -765,6 +765,97 @@ def step_refs(cfg: dict, only=None) -> None:
         print((zz[col].value_counts(normalize=True) * 100).round(1).head(16).to_string())
 
 
+# --------------------------------------------------------------------------- local points
+def locate_points(cfg: dict, lon: np.ndarray, lat: np.ndarray, sid: str):
+    """Site grid position of points: x, y, patch (r, c), high-Andes segment, 120 m cell (i, j); −1 outside."""
+    from pyproj import Transformer
+
+    g = load_grid(cfg, sid)
+    x, y = Transformer.from_crs(4326, g["crs"], always_xy=True).transform(lon, lat)
+    x, y = np.asarray(x), np.asarray(y)
+    pm = cfg["patch_px"] * g["res"]
+    r = np.floor((g["y1"] - y) / pm).astype(int)
+    c = np.floor((x - g["x0"]) / pm).astype(int)
+    inside = (r >= 0) & (c >= 0) & (r < g["H"] // cfg["patch_px"]) & (c < g["W"] // cfg["patch_px"])
+    seg = np.full(len(x), -1)
+    i = np.full(len(x), -1)
+    j = np.full(len(x), -1)
+    cm = cfg["fine"]["stride"] * g["res"]
+    for k, (r0, r1, c0, c1) in enumerate(g.get("segments", [])):
+        m = inside & (r >= r0) & (r < r1) & (c >= c0) & (c < c1) & (seg < 0)
+        seg[m] = k
+        i[m] = np.floor((g["y1"] - r0 * pm - y[m]) / cm).astype(int)
+        j[m] = np.floor((x[m] - g["x0"] - c0 * pm) / cm).astype(int)
+    return x, y, np.where(inside, r, -1), np.where(inside, c, -1), seg, i, j
+
+
+def step_points(cfg: dict, only=None) -> None:
+    """Local points (soil survey, GLanCE) on the site grids → points.parquet (Mac: needs local data)."""
+    import geopandas as gpd
+    import pandas as pd
+
+    pc = cfg["points"]
+    root = Path(cfg["data_root"]).expanduser()
+    parts = []
+    # soil survey: one row per point (top layer), cover class, hydrophysical properties
+    s = pc["soil"]
+    soil = pd.read_csv(root / s["path"])
+    soil = soil[soil.Produndida.astype(str) == s["depth"]].drop_duplicates(s["id"])
+    props = {k: pd.to_numeric(soil[v], errors="coerce").to_numpy() for k, v in s["properties"].items()}
+    parts.append(
+        pd.DataFrame(
+            {
+                "dataset": "soil",
+                "point_id": soil[s["id"]].astype(str).to_numpy(),
+                "group": soil[s["group_by"]].astype(str).to_numpy(),
+                "label_raw": soil[s["label"]].astype(str).str.strip().to_numpy(),
+                "lon": soil.lon_wgs84.to_numpy(),
+                "lat": soil.lat_wgs84.to_numpy(),
+                **props,
+            }
+        ).assign(label=lambda t: t.label_raw.map(s["classes"]))
+    )
+    # GLanCE training points with a segment overlapping the analysis years
+    gl = pc["glance"]
+    gp = gpd.read_parquet(REPO_ROOT / gl["path"])
+    y0, y1 = gl["years"]
+    gp = gp[(gp.Start_Year <= y1) & (gp.End_Year >= y0)]
+    parts.append(
+        pd.DataFrame(
+            {
+                "dataset": "glance",
+                "point_id": gp.Glance_ID.astype(str).to_numpy(),
+                "group": gp.country.astype(str).to_numpy(),
+                "label_raw": gp.l2.astype(str).to_numpy(),
+                "label": gp.l1.astype(str).to_numpy(),
+                "lon": gp.geometry.x.to_numpy(),
+                "lat": gp.geometry.y.to_numpy(),
+            }
+        )
+    )
+    pts = pd.concat(parts, ignore_index=True)
+    out = []
+    for site in selected(cfg, only):
+        x, y, r, c, seg, i, j = locate_points(cfg, pts.lon.to_numpy(), pts.lat.to_numpy(), site["id"])
+        m = r >= 0
+        if m.any():
+            out.append(
+                pts[m].assign(site=site["id"], x=x[m], y=y[m], r=r[m], c=c[m], segment=seg[m], i=i[m], j=j[m])
+            )
+    res = pd.concat(out, ignore_index=True)
+    elev, inz = zone_flags(cfg, res.lon.to_numpy(), res.lat.to_numpy())
+    res["elev"], res["in_zone"] = elev, inz
+    res.to_parquet(cfg["out"] / "points.parquet")
+    print("→ points.parquet")
+    print(
+        res.assign(in_segment=res.segment >= 0)
+        .groupby(["dataset", "site"])
+        .agg(points=("point_id", "size"), in_120m_segment=("in_segment", "sum"))
+        .to_string()
+    )
+    print(res[res.dataset == "soil"].groupby(["group", "label"]).size().unstack(fill_value=0).to_string())
+
+
 # --------------------------------------------------------------------------- pack
 def step_pack(cfg: dict, only=None) -> None:
     """Mac-side inputs for Colab (grids, masks, reference tables; imagery is built there) → zip."""
@@ -772,7 +863,12 @@ def step_pack(cfg: dict, only=None) -> None:
 
     out = REPO_ROOT / "data/colab/exp009_inputs.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
-    files = [cfg["out"] / "patches.parquet", cfg["out"] / "sites.csv", cfg["out"] / "fine" / "cells.parquet"]
+    files = [
+        cfg["out"] / "patches.parquet",
+        cfg["out"] / "sites.csv",
+        cfg["out"] / "fine" / "cells.parquet",
+        cfg["out"] / "points.parquet",
+    ]
     for site in selected(cfg, only):
         d = cfg["out"] / site["id"]
         files += [d / "grid.json", d / "zone.npy", d / "high.npy"]
@@ -818,6 +914,22 @@ def pick_device() -> str:
     return "cpu"
 
 
+def tile_margin(cfg: dict, name: str, fine: bool = False) -> int:
+    """Outputs dropped at each tile edge (overlapping tiles, see embed_raster / dense_map); from config."""
+    olmo = name in cfg["olmoearth"]
+    if fine:
+        return cfg["fine"]["olmoearth"]["margin"] if olmo else cfg["fine"]["margin_tokens"]
+    return cfg["embedding"]["margin_olmoearth"] if olmo else cfg["embedding"]["margin_tokens"]
+
+
+def is_current(path: Path, margin: int) -> bool:
+    """Output exists and was made with this tile margin (files without the key: margin 0, abutting tiles)."""
+    if not path.exists():
+        return False
+    with np.load(path) as z:
+        return int(z["margin"]) == margin if "margin" in z.files else margin == 0
+
+
 def build_embedder(cfg: dict, name: str, dev: str):
     from bridge_lc.models.embeddings import OlmoEarthEmbedder, PatchEmbedder
 
@@ -847,7 +959,10 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
     T = len(cfg["hls"]["seasons"])
     timing = []
     for name in models:
-        todo = [s for s in selected(cfg, only) if not (site_out(cfg, s["id"]) / f"emb_{name}.npz").exists()]
+        mg = tile_margin(cfg, name)
+        todo = [
+            s for s in selected(cfg, only) if not is_current(site_out(cfg, s["id"]) / f"emb_{name}.npz", mg)
+        ]
         if not todo:
             print(f"[{name}] embeddings exist for all sites, skipping", flush=True)
             continue
@@ -880,7 +995,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 x = x.reshape(T, C, H, W).transpose(1, 0, 2, 3)  # (C, T, H, W)
                 valid = (x != fill).all(axis=(0, 1))
                 x = model.standardise(x, fill)
-                fts, vf, nt = embed_raster(model, x, valid, tile, bs, patch, amp=amp)
+                fts, vf, nt = embed_raster(model, x, valid, tile, bs, patch, amp=amp, margin=mg)
                 del x
                 h, w = H // patch, W // patch
                 for ly, v in fts.items():
@@ -891,7 +1006,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 n += nt
             path = site_out(cfg, site["id"]) / f"emb_{name}.npz"
             tmp = path.with_name(path.stem + ".tmp.npz")
-            np.savez(tmp, valid_frac=vfrac, **{f"layer{ly}": v for ly, v in feats.items()})
+            np.savez(tmp, valid_frac=vfrac, margin=mg, **{f"layer{ly}": v for ly, v in feats.items()})
             tmp.rename(path)
             dt = time.time() - t1
             print(
@@ -1232,7 +1347,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
             (s, k)
             for s in sites
             for k in range(len(load_grid(cfg, s["id"])["segments"]))
-            if not (fine_dir(cfg, s["id"]) / f"dense_{name}_s{k}.npz").exists()
+            if not is_current(fine_dir(cfg, s["id"]) / f"dense_{name}_s{k}.npz", tile_margin(cfg, name, True))
         ]
         if not todo:
             print(f"[{name}] dense features exist, skipping", flush=True)
@@ -1245,7 +1360,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 "out_patch": f["olmoearth"]["out_patch"],
             }
             model = OlmoEarthEmbedder(name, n_frames=T, dates=cfg["olmoearth"]["dates"], device=dev, **o)
-            pcas, ppath = None, cfg["out"] / "fine" / f"pca_{name}.npz"
+            pcas, ppath = None, cfg["out"] / "fine" / f"pca_{name}_m{tile_margin(cfg, name, True)}.npz"
         else:
             model = PatchEmbedder(name, n_frames=T, bands=cfg["hls"]["bands"], device=dev)
             pcas = fit_pca_from_patches(cfg, name, model.layers)
@@ -1279,7 +1394,13 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
             x = model.standardise(x, fill)
             if olmo:
                 feats, _, _ = embed_raster(
-                    model, x, valid, f["olmoearth"]["tile"], bs, f["olmoearth"]["out_patch"]
+                    model,
+                    x,
+                    valid,
+                    f["olmoearth"]["tile"],
+                    bs,
+                    f["olmoearth"]["out_patch"],
+                    margin=tile_margin(cfg, name, True),
                 )
                 Hc, Wc = (r1 - r0) * P // stride, (c1 - c0) * P // stride
                 feats = {ly: v[:Hc, :Wc].astype("float32") for ly, v in feats.items()}
@@ -1314,6 +1435,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                     tile=em["tile"],
                     P=P,
                     batch_size=bs,
+                    margin=tile_margin(cfg, name, True),
                     project=lambda ly, a, pcas=pcas: (
                         pcas[ly].transform(a.reshape(-1, a.shape[-1])).reshape(*a.shape[:-1], -1)
                     ),
@@ -1326,6 +1448,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 tmp,
                 segment=np.array([r0, r1, c0, c1]),
                 stride=stride,
+                margin=tile_margin(cfg, name, True),
                 valid_frac=vf.astype("float16"),
                 **{f"layer{ly}": v.astype("float16") for ly, v in feats.items()},
             )
@@ -1537,6 +1660,7 @@ def step_atlas(cfg: dict) -> None:
     c = c.assign(ndvi_dry=sp[:, 12], ndvi_wet=sp[:, 13])[common].reset_index(drop=True)
     odir = cfg["out"] / "atlas"
     odir.mkdir(parents=True, exist_ok=True)
+    c[["site", "segment", "i", "j"]].to_parquet(odir / "cells_index.parquet")  # rows of labels_*.npy
     dev = pick_device() if importlib.util.find_spec("torch") else "cpu"
     dev = "cpu" if dev == "mps" else dev
     summary = []
@@ -1597,6 +1721,414 @@ def step_atlas(cfg: dict) -> None:
     print(s.round(2).to_string(index=False))
 
 
+# --------------------------------------------------------------------------- deeper frozen analysis
+def last_layers(feats: dict) -> dict:
+    """One feature set per encoder: its deepest layer (names '<model>_l<n>' or '<model>_llast')."""
+    best: dict[str, tuple[float, str]] = {}
+    for k in feats:
+        if k == "spectral" or "_l" not in k:
+            continue
+        model, ly = k.rsplit("_l", 1)
+        rank = float("inf") if ly == "last" else float(ly)
+        if model not in best or rank > best[model][0]:
+            best[model] = (rank, k)
+    return {m: feats[k] for m, (_, k) in best.items()}
+
+
+def with_baselines(cfg: dict, d, feats: dict) -> dict:
+    """Encoders (deepest layer) + the `deep.baselines`: elevation, spectral, spectral + elevation."""
+    out = last_layers(feats)
+    for name, spec in cfg["deep"]["baselines"].items():
+        cols, ok = [], np.ones(len(d), bool)
+        for s in [spec] if isinstance(spec, str) else spec:
+            if s == "spectral":
+                X, v = feats["spectral"]
+                cols.append(X)
+                ok &= v
+            else:
+                v = d[s].to_numpy(float)[:, None]
+                cols.append(np.nan_to_num(v))
+                ok &= np.isfinite(v[:, 0])
+        out[f"baseline_{name}"] = (np.concatenate(cols, 1).astype("float32"), ok)
+    return out
+
+
+def subclass_profile(c, lab: np.ndarray, soil=None) -> list[dict]:
+    """Sub-clusters of one class: size, elevation, NDVI, WorldCover, wetland references, soil points."""
+    rows = []
+    for s in np.unique(lab):
+        m = lab == s
+        t = c[m]
+
+        def top(col, n=2, t=t):
+            vc = t[col].dropna().astype(str).value_counts(normalize=True).head(n)
+            return "; ".join(f"{k} {v:.0%}" for k, v in vc.items())
+
+        row = {
+            "sub": int(s),
+            "cells": int(m.sum()),
+            "share": m.mean(),
+            "elev_p50": t.elev.median(),
+            "ndvi_dry": t.ndvi_dry.mean(),
+            "ndvi_wet": t.ndvi_wet.mean(),
+            "sites": top("site", 3),
+            "eco_label": top("eco_label", 2),
+            "col_paramo25k": top("col_paramo25k_label", 2),
+            "bofedal_inv": t.bofedal_inv.fillna(False).astype(bool).mean(),
+            "wet_flag": t.wet_flag.fillna(False).astype(bool).mean(),
+        }
+        for w in ("grass", "shrub", "tree", "herb_wetland", "bare", "water", "snow", "crop"):
+            if f"wc_{w}" in t:
+                row[f"wc_{w}"] = t[f"wc_{w}"].where(t[f"wc_{w}"] >= 0).mean()
+        if soil is not None:
+            ss = soil[soil["sub_id"] == s]
+            row["soil_points"] = "; ".join(f"{k} {v}" for k, v in ss.label.value_counts().items())
+        rows.append(row)
+    return rows
+
+
+def soil_tests(cfg: dict, soil, sets: dict, scale: str) -> tuple[list, list]:
+    """Soil survey points: cover class (linear probe and k-NN) and hydrophysical properties (ridge), one
+    catchment held out at a time. ``sets`` = {features: (X, valid)} for the rows of ``soil``."""
+    from scipy.stats import spearmanr
+    from sklearn.decomposition import PCA
+    from sklearn.linear_model import RidgeCV
+    from sklearn.metrics import balanced_accuracy_score
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.preprocessing import StandardScaler
+
+    from bridge_lc.evaluation.probes import probe_cv
+
+    dp = cfg["deep"]
+    ok = np.logical_and.reduce([v for _, v in sets.values()])
+    soil = soil[ok].reset_index(drop=True)
+    grp = soil.group.to_numpy()
+    fold = np.unique(grp, return_inverse=True)[1]
+    unit = ["site", "r", "c"] if scale == "480m" else ["site", "segment", "i", "j"]
+    n_units = soil[unit].drop_duplicates().shape[0]
+    print(f"[deep] soil points {scale}: {len(soil)} points in {n_units} units, catchments {sorted(set(grp))}")
+    rows, props = [], []
+    for fname, (X, _) in sets.items():
+        X = X[ok]
+        r = probe_cv(
+            X,
+            soil.label.to_numpy(),
+            fold,
+            min_class_n=5,
+            max_train=None,
+            pca_dims=16,
+            C=dp["soil"]["C"],
+            seed=dp["seed"],
+        )
+        base = {"features": fname, "scale": scale, "validation": "catchment held out"}
+        rows.append({**base, "points": "soil_cover", **{k: v for k, v in r.items() if k != "pred"}})
+        pk = np.full(len(soil), "", dtype=object)
+        for k in np.unique(fold):
+            tr, te = fold != k, fold == k
+            sc = StandardScaler().fit(X[tr])
+            knn = KNeighborsClassifier(dp["soil"]["knn"]).fit(sc.transform(X[tr]), soil.label[tr])
+            pk[te] = knn.predict(sc.transform(X[te]))
+        rows.append(
+            {
+                **base,
+                "points": "soil_cover_knn",
+                "n": len(soil),
+                "n_classes": soil.label.nunique(),
+                "balanced_accuracy": balanced_accuracy_score(soil.label, pk.astype(str)),
+                "accuracy": float((pk == soil.label.to_numpy()).mean()),
+            }
+        )
+        for prop in cfg["points"]["soil"]["properties"]:
+            y = soil[prop].to_numpy(float)
+            if prop in cfg["points"]["soil"]["log_properties"]:
+                y = np.log10(np.clip(y, 1e-3, None))
+            m = np.isfinite(y)
+            yp = np.full(len(y), np.nan)
+            for k in np.unique(fold):
+                tr, te = m & (fold != k), m & (fold == k)
+                if tr.sum() < 10 or te.sum() == 0:
+                    continue
+                sc = StandardScaler().fit(X[tr])
+                p = PCA(min(10, X.shape[1], tr.sum() - 1)).fit(sc.transform(X[tr]))
+                reg = RidgeCV(alphas=np.logspace(-2, 3, 12)).fit(p.transform(sc.transform(X[tr])), y[tr])
+                yp[te] = reg.predict(p.transform(sc.transform(X[te])))
+            v = m & np.isfinite(yp)
+            ss_res, ss_tot = ((y[v] - yp[v]) ** 2).sum(), ((y[v] - y[v].mean()) ** 2).sum()
+            props.append(
+                {
+                    "features": fname,
+                    "scale": scale,
+                    "property": prop,
+                    "n": int(v.sum()),
+                    "r2": 1 - ss_res / ss_tot if ss_tot > 0 else np.nan,
+                    "spearman": spearmanr(y[v], yp[v]).statistic if v.sum() > 2 else np.nan,
+                }
+            )
+    return rows, props
+
+
+def subclasses(cfg: dict, t, enc: dict, key: list[str], soil, scale: str, min_n: int):
+    """k-means inside each high-Andean class (k by silhouette), profiles, and agreement (ARI) between feature
+    sets on the same units. ``t``: units (patches or cells) of the high-Andean groups; ``enc``: {name: X}."""
+    from sklearn.cluster import KMeans
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import adjusted_rand_score, silhouette_score
+
+    dp, sc = cfg["deep"], cfg["deep"]["subclass"]
+    ukey = t[key].astype(str).agg("|".join, axis=1).to_numpy()
+    skey = soil[key].astype(str).agg("|".join, axis=1) if soil is not None and len(soil) else None
+    print(f"[deep] sub-classes {scale}: {len(t)} high-Andean units, {len(enc)} feature sets", flush=True)
+    rows, agree, labels = [], [], {}
+    rng = np.random.default_rng(dp["seed"])
+    for by in sc["by"]:
+        vc = t[by].value_counts()
+        for cls in vc[vc >= min_n].index:
+            idx = np.flatnonzero((t[by] == cls).to_numpy())
+            labs = {}
+            for fname, X in enc.items():
+                Z = X[idx]
+                Z = (Z - Z.mean(0)) / (Z.std(0) + 1e-6)
+                Z = PCA(min(16, Z.shape[1]), random_state=dp["seed"]).fit_transform(Z)
+                fi = (
+                    np.arange(len(idx))
+                    if len(idx) <= sc["sample"]
+                    else rng.choice(len(idx), sc["sample"], False)
+                )
+                si = fi[: sc["silhouette_sample"]]
+                best = None
+                for k in sc["k"]:
+                    km = KMeans(k, n_init=3, random_state=dp["seed"]).fit(Z[fi])
+                    s = silhouette_score(Z[si], km.predict(Z[si]))
+                    if best is None or s > best[0]:
+                        best = (s, k, km)
+                lab = best[2].predict(Z)
+                labs[fname] = lab
+                soil_in = None
+                if skey is not None:
+                    where = dict(zip(ukey[idx], lab, strict=True))
+                    soil_in = soil[skey.isin(where).to_numpy()].assign(
+                        sub_id=skey[skey.isin(where)].map(where)
+                    )
+                for row in subclass_profile(t.iloc[idx], lab, soil_in):
+                    rows.append(
+                        {
+                            "scale": scale,
+                            "by": by,
+                            "class": cls,
+                            "features": fname,
+                            "k": best[1],
+                            "silhouette": best[0],
+                            **row,
+                        }
+                    )
+                labels[f"{by}|{cls}|{fname}"] = (idx, lab)
+            names = list(labs)
+            for i1, n1 in enumerate(names):
+                for n2 in names[i1 + 1 :]:
+                    agree.append(
+                        {
+                            "scale": scale,
+                            "by": by,
+                            "class": cls,
+                            "a": n1,
+                            "b": n2,
+                            "ari": adjusted_rand_score(labs[n1], labs[n2]),
+                        }
+                    )
+            print(f"  {scale} {by} = {cls}: {len(idx)} units", flush=True)
+    return rows, agree, labels
+
+
+def save_subclass_labels(t, key: list[str], labels: dict, path: Path) -> None:
+    """Sub-class per unit: one column '<by>|<class>|<features>' per class and feature set (−1 = outside)."""
+    out = t[key].copy()
+    for name, (idx, lab) in labels.items():
+        col = np.full(len(t), -1, "int16")
+        col[idx] = lab
+        out[name] = col
+    out.to_parquet(path)
+
+
+def step_deep(cfg: dict, only=None) -> None:
+    """Deeper frozen analysis → deep/: probes, probe adjudication, boundaries, points, 120 m sub-classes."""
+    import pandas as pd
+
+    from bridge_lc.evaluation.probes import (
+        adjudicate,
+        boundary_auc,
+        neighbour_pairs,
+        probe_cv,
+        site_block_folds,
+    )
+
+    dp = cfg["deep"]
+    odir = cfg["out"] / "deep"
+    odir.mkdir(parents=True, exist_ok=True)
+    pkw = dict(min_class_n=dp["min_class_n"], max_train=dp["max_train"], pca_dims=dp["pca_dims"], C=dp["C"])
+
+    # ---- 480 m: zone patches valid for every feature set
+    d = pd.read_parquet(cfg["inputs"] / "patches.parquet")
+    d = d[d.in_zone & (d.site.isin(only) if only else True)].reset_index(drop=True)
+    sets = with_baselines(cfg, d, feature_table(cfg, d))
+    common = np.logical_and.reduce([ok for _, ok in sets.values()])
+    d = d[common].reset_index(drop=True)
+    sets = {k: X[common] for k, (X, _) in sets.items()}
+    print(f"[deep] 480 m: {len(sets)} feature sets, {len(d)} patches valid for all", flush=True)
+    folds = site_block_folds(d.site, d.x, d.y, dp["block_m"], dp["n_folds"], dp["seed"])
+    rows, adj_rows, bnd_rows = [], [], []
+    a_idx, b_idx = neighbour_pairs(d.r, d.c, d.site)
+    for fname, X in sets.items():
+        t0 = time.time()
+        for target in dp["probe_targets"]:
+            if target not in d:
+                continue
+            r = probe_cv(X, d[target].to_numpy(), folds, seed=dp["seed"], **pkw)
+            rows.append({"features": fname, "target": target, **{k: v for k, v in r.items() if k != "pred"}})
+        for pair in dp["adjudicate_pairs"]:
+            o, b = cfg["references"]["disagreement"][pair]
+            r = adjudicate(
+                X,
+                d[o].to_numpy(),
+                d[b].to_numpy(),
+                folds,
+                min_class_n=dp["min_adjudicate_class_n"],
+                max_train=dp["max_train"],
+                pca_dims=dp["pca_dims"],
+                C=dp["C"],
+                seed=dp["seed"],
+            )
+            dtype = (
+                d[f"dis_{pair}"].map({1: "grassland_savanna", 2: "forest_nonforest", 3: "other"}).to_numpy()
+            )
+            off, reb = d[o].astype(str).to_numpy(), d[b].astype(str).to_numpy()
+            dis = (d[o] >= 0).to_numpy() & (d[b] >= 0).to_numpy() & (off != reb)
+            for ty in ["all", "grassland_savanna", "forest_nonforest", "other"]:
+                m = dis if ty == "all" else dis & (dtype == ty)
+                s = m & r["scored"]
+                n = int(s.sum())
+                adj_rows.append(
+                    {
+                        "features": fname,
+                        "pair": pair,
+                        "type": ty,
+                        "n_disagree": int(m.sum()),
+                        "n_scored": n,
+                        "official": (r["pred"][s] == off[s]).mean() if n else np.nan,
+                        "rebuilt": (r["pred"][s] == reb[s]).mean() if n else np.nan,
+                    }
+                )
+        for ref in dp["boundary_refs"]:
+            bnd_rows.append({"features": fname, "reference": ref, **boundary_auc(X, d[ref], a_idx, b_idx)})
+        print(f"  {fname}: probes, adjudication, boundaries ({time.time() - t0:.0f} s)", flush=True)
+    probes = pd.DataFrame(rows)
+    probes.to_csv(odir / "probes_480m.csv", index=False)
+    adj = pd.DataFrame(adj_rows).assign(neither=lambda t: 1 - t.official - t.rebuilt)
+    adj.to_csv(odir / "adjudication.csv", index=False)
+    pd.DataFrame(bnd_rows).to_csv(odir / "boundaries.csv", index=False)
+
+    # ---- points: GLanCE (480 m patches, spatial blocks) and soil survey (120 m cells, catchment held out)
+    pts = pd.read_parquet(cfg["inputs"] / "points.parquet")
+    pts = pts[pts.site.isin(only)] if only else pts
+    prow = []
+    gl = pts[(pts.dataset == "glance") & pts.in_zone].reset_index(drop=True)
+    if len(gl):
+        gs = with_baselines(cfg, gl, feature_table(cfg, gl))
+        ok = np.logical_and.reduce([v for _, v in gs.values()])
+        gl = gl[ok].reset_index(drop=True)
+        gf = site_block_folds(gl.site, gl.x, gl.y, dp["block_m"], dp["n_folds"], dp["seed"])
+        for fname, (X, _) in gs.items():
+            r = probe_cv(X[ok], gl.label.to_numpy(), gf, seed=dp["seed"], **pkw)
+            prow.append(
+                {
+                    "features": fname,
+                    "points": "glance_l1",
+                    "scale": "480m",
+                    "validation": "10 km blocks",
+                    **{k: v for k, v in r.items() if k != "pred"},
+                }
+            )
+    # soil survey at both native scales: 480 m patches (every encoder), 120 m cells (OlmoEarth)
+    soil_all = pts[pts.dataset == "soil"].reset_index(drop=True)
+    sprop_rows = []
+    sub_rows, agree_rows = [], []
+    if len(soil_all):
+        s480 = soil_all[soil_all.r >= 0].reset_index(drop=True)
+        r1, r2 = soil_tests(cfg, s480, with_baselines(cfg, s480, feature_table(cfg, s480)), "480m")
+        prow += r1
+        sprop_rows += r2
+        s120 = soil_all[soil_all.segment >= 0].reset_index(drop=True)
+        f120 = fine_features(cfg, s120)
+        if len(last_layers(f120)):
+            r1, r2 = soil_tests(cfg, s120, with_baselines(cfg, s120, f120), "120m")
+            prow += r1
+            sprop_rows += r2
+    pd.DataFrame(prow).to_csv(odir / "points_probes.csv", index=False)
+    pd.DataFrame(sprop_rows).to_csv(odir / "soil_properties.csv", index=False)
+
+    # ---- sub-classes inside each high-Andean class, at both native scales
+    sc_cfg = dp["subclass"]
+    hi = d.grp_nat.isin(sc_cfg["groups"]).to_numpy()
+    t480 = d[hi].reset_index(drop=True)
+    sp480 = sets["baseline_spectral"][hi]
+    t480 = t480.assign(ndvi_dry=sp480[:, 12], ndvi_wet=sp480[:, 13])
+    enc480 = {k: X[hi] for k, X in sets.items() if not k.startswith("baseline") or k == "baseline_spectral"}
+    soil480 = soil_all[soil_all.r >= 0] if len(soil_all) else None
+    rows, ag, labs480 = subclasses(
+        cfg, t480, enc480, ["site", "r", "c"], soil480, "480m", sc_cfg["min_patches"]
+    )
+    sub_rows += rows
+    agree_rows += ag
+    save_subclass_labels(t480, ["site", "r", "c"], labs480, odir / "subclass_labels_480m.parquet")
+    c = pd.read_parquet(cfg["inputs"] / "fine" / "cells.parquet")
+    c = c[c.site.isin(only)].reset_index(drop=True) if only else c
+    fsets = fine_features(cfg, c)
+    if len(last_layers(fsets)):
+        sp = fsets["spectral"][0]
+        c = c.assign(ndvi_dry=sp[:, 12], ndvi_wet=sp[:, 13])
+        enc = last_layers(fsets) | {"spectral": fsets["spectral"]}
+        okc = (
+            np.logical_and.reduce([v for _, v in enc.values()]) & c.grp_nat.isin(sc_cfg["groups"]).to_numpy()
+        )
+        c = c[okc].reset_index(drop=True)
+        enc = {k: X[okc] for k, (X, _) in enc.items()}
+        soil120 = soil_all[soil_all.segment >= 0] if len(soil_all) else None
+        key = ["site", "segment", "i", "j"]
+        rows, ag, labs120 = subclasses(cfg, c, enc, key, soil120, "120m", sc_cfg["min_cells"])
+        sub_rows += rows
+        agree_rows += ag
+        save_subclass_labels(c, key, labs120, odir / "subclass_labels_120m.parquet")
+    pd.DataFrame(sub_rows).to_csv(odir / "subclasses.csv", index=False)
+    pd.DataFrame(agree_rows).to_csv(odir / "subclass_agreement.csv", index=False)
+
+    # ---- console summary
+    piv = probes.pivot_table(index="features", columns="target", values="balanced_accuracy").round(2)
+    print(f"\nBalanced accuracy of a linear probe, 480 m, 10 km spatial blocks\n{piv.to_string()}")
+    a = adj[adj.type.isin(["all", "grassland_savanna", "forest_nonforest"])]
+    tab = a.pivot_table(index="features", columns=["pair", "type"], values="official")
+    print(
+        "\nWhere official and rebuilt IGBP disagree: share siding with the OFFICIAL class (probe trained on"
+    )
+    print("agreement patches). Read against the spectral baseline: the training set itself tilts the result.")
+    print(tab.round(2).to_string())
+    if "baseline_spectral" in tab.index:
+        print("\nSame, minus the spectral baseline (+ = encoder sides with official more than plain spectra)")
+        print((tab - tab.loc["baseline_spectral"]).drop(index="baseline_spectral").round(2).to_string())
+    if prow:
+        pp = pd.DataFrame(prow)
+        pp = pp.pivot_table(index="features", columns=["scale", "points"], values="balanced_accuracy")
+        print(f"\nPoints (balanced accuracy)\n{pp.round(2).to_string()}")
+    if sprop_rows:
+        sp_ = pd.DataFrame(sprop_rows).pivot_table(
+            index="features", columns=["scale", "property"], values="r2"
+        )
+        print(f"\nSoil properties, R² with the catchment held out\n{sp_.round(2).to_string()}")
+    if agree_rows:
+        ag = pd.DataFrame(agree_rows)
+        base = ag.a.str.contains("spectral") | ag.b.str.contains("spectral")
+        print("\nDo encoders find the same sub-classes? mean ARI between encoders (480 m), per class")
+        print(ag[~base & (ag.scale == "480m")].groupby(["by", "class"]).ari.mean().round(2).to_string())
+
+
 # --------------------------------------------------------------------------- main
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -1607,6 +2139,7 @@ def main() -> None:
             "hls",
             "s2",
             "verify",
+            "points",
             "refs",
             "pack",
             "embed",
@@ -1614,6 +2147,7 @@ def main() -> None:
             "dense",
             "fine_refs",
             "atlas",
+            "deep",
         ],
     )
     ap.add_argument("--models", default="main", help="main | thor | olmoearth | all | comma-separated names")
@@ -1636,6 +2170,8 @@ def main() -> None:
         step_dense(cfg, fine_models(cfg, a.models), only, a.batch_size, a.amp)
     elif a.step == "atlas":
         step_atlas(cfg)
+    elif a.step == "deep":
+        step_deep(cfg, only)
     elif a.step == "analyze":
         step_analyze(cfg)
     elif a.step == "sites":
