@@ -20,7 +20,7 @@ Colab secrets; Sentinel-2 and WorldCover: Planetary Computer); everything is kep
 1. **Mac:** `python scripts/exp009_fm_patterns.py sites`, `refs`, `fine_refs`, `pack` → upload
    `data/colab/exp009_inputs.zip` to `MyDrive/BRIDGE_colab/`.
 2. **Colab secrets:** `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD`.
-3. **Run all** (GPU runtime). Each step skips what is on Drive; model weights are cached on Drive.
+3. **Run all** (GPU runtime). Each step skips what is on Drive; model weights download to the local disk each session (the Drive mount corrupts the Hugging Face cache).
 
 ## EXP005 — do frozen FMs detect páramo, bofedales and wetlands by themselves?
 
