@@ -239,31 +239,53 @@ class OlmoEarthEmbedder:
         return {"last": F.adaptive_avg_pool2d(f, grid).permute(0, 2, 3, 1)}
 
 
-def embed_raster(model, x: np.ndarray, valid: np.ndarray, tile: int, batch_size: int, patch: int, amp=False):
+def embed_raster(
+    model,
+    x: np.ndarray,
+    valid: np.ndarray,
+    tile: int,
+    batch_size: int,
+    patch: int,
+    amp=False,
+    margin: int = 0,
+):
     """Standardised ``(C, T, H, W)`` image → ``{layer: (gh, gw, D) f16}``, valid share per patch, tiles.
 
     The image is padded to whole tiles (zeros = band mean after standardisation, as in EXP003/EXP004);
     ``patch`` = image pixels per output feature (16 for HLS encoders, 48 for OlmoEarth at 10 m).
+    ``margin`` (outputs): tiles overlap and only their central ``tile/patch − 2·margin`` outputs are kept, so
+    no kept feature sits at a tile edge with truncated context (0 = abutting tiles, EXP003–EXP005).
     """
     import torch
 
     C, T, H, W = x.shape
-    Hp, Wp = int(np.ceil(H / tile)) * tile, int(np.ceil(W / tile)) * tile
-    gh, gw = Hp // patch, Wp // patch
-    x = np.pad(x, ((0, 0), (0, 0), (0, Hp - H), (0, Wp - W)))
-    valid = np.pad(valid, ((0, Hp - H), (0, Wp - W)))
-    tiles = [(i, j) for i in range(0, Hp, tile) for j in range(0, Wp, tile)]
+    g = tile // patch
+    keep = g - 2 * margin
+    if keep < 1:
+        raise ValueError(f"margin {margin} leaves no output of a {g}-output tile")
+    step = keep * patch
+    nty, ntx = -(-H // step), -(-W // step)
+    gh, gw = nty * keep, ntx * keep
+    m = margin * patch
+    Hp, Wp = (nty - 1) * step + tile, (ntx - 1) * step + tile
+    x = np.pad(x, ((0, 0), (0, 0), (m, Hp - H - m), (m, Wp - W - m)))
+    valid = np.pad(valid, ((0, gh * patch - H), (0, gw * patch - W)))
+    tiles = [(a, b) for a in range(nty) for b in range(ntx)]
     dev = getattr(model, "device", "cpu")
     feats: dict = {}
-    for b in range(0, len(tiles), batch_size):
-        batch = tiles[b : b + batch_size]
-        xb = torch.from_numpy(np.stack([x[:, :, i : i + tile, j : j + tile] for i, j in batch]))
+    for s in range(0, len(tiles), batch_size):
+        batch = tiles[s : s + batch_size]
+        xb = torch.from_numpy(
+            np.stack([x[:, :, a * step : a * step + tile, b * step : b * step + tile] for a, b in batch])
+        )
         for ly, f in model(xb.to(dev), amp=amp).items():
             f = f.cpu().numpy().astype("float16")
             if ly not in feats:
                 feats[ly] = np.zeros((gh, gw, f.shape[-1]), "float16")
-            for k, (i, j) in enumerate(batch):
-                feats[ly][i // patch : (i + tile) // patch, j // patch : (j + tile) // patch] = f[k]
+            for k, (a, b) in enumerate(batch):
+                feats[ly][a * keep : (a + 1) * keep, b * keep : (b + 1) * keep] = f[
+                    k, margin : margin + keep, margin : margin + keep
+                ]
     vfrac = valid.reshape(gh, patch, gw, patch).mean(axis=(1, 3))
     return feats, vfrac, len(tiles)
 

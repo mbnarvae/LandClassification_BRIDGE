@@ -106,3 +106,31 @@ def test_best_cluster_f1_restricted_to_allowed_groups():
     r = best_cluster_f1(groups, pos, ~pos, 2, allowed=np.array([False, True]))
     assert r["group"] == 1 and abs(r["f1"] - 0.4) < 1e-9  # TP 1, FP 1, FN 2
     assert best_cluster_f1(groups, pos, ~pos, 2, allowed=np.array([False, False]))["group"] == -1
+
+
+@pytest.mark.parametrize("margin", [1, 2])
+def test_dense_map_with_margin_keeps_alignment(margin):
+    """Overlapping tiles (central tokens kept) must give the same window features as abutting tiles."""
+    rng = np.random.default_rng(1)
+    H, W = 70, 101
+    x = rng.normal(size=(3, 2, H, W)).astype(np.float32)
+    out = dense_map(_window_mean_encoder(), x, stride=4, tile=96, batch_size=5, margin=margin)
+    np.testing.assert_allclose(out[7][..., 0], _direct(x[0, 0], 4, 16), atol=1e-5)
+
+
+def test_dense_map_margin_never_keeps_edge_tokens():
+    """Fake encoder that flags tokens on the tile border: with margin ≥ 1 none of them reaches the map."""
+
+    def embed(xb):
+        B, _, _, h, w = xb.shape
+        g = h // 16
+        f = np.zeros((B, g, g, 1), np.float32)
+        f[:, [0, -1], :, 0] = 1
+        f[:, :, [0, -1], 0] = 1
+        return {7: f}
+
+    x = np.zeros((1, 1, 90, 130), np.float32)
+    assert dense_map(embed, x, stride=4, tile=96, margin=0)[7].max() == 1
+    assert dense_map(embed, x, stride=4, tile=96, margin=1)[7].max() == 0
+    with pytest.raises(ValueError):
+        dense_map(embed, x, stride=4, tile=96, margin=3)

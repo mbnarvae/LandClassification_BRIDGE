@@ -61,3 +61,30 @@ def test_embed_raster_pads_to_tiles_and_places_patches():
     assert feats["last"].shape == (4, 6, 1) and vfrac.shape == (4, 6) and n == 2 * 3
     assert feats["last"][1, 3, 0] == 1 and feats["last"].sum() == 1
     assert vfrac[0, 0] == 1 and vfrac[3, 0] == 0  # padded rows have no valid pixels
+
+
+def test_embed_raster_margin_same_patches_no_edge_outputs():
+    from bridge_lc.models.embeddings import embed_raster
+
+    class Fake:  # patch mean of channel 0, plus a flag on the tile-border outputs
+        device = "cpu"
+
+        def __call__(self, xb, amp=False):
+            B, C, T, H, W = xb.shape
+            m = xb[:, 0, 0].reshape(B, H // 16, 16, W // 16, 16).mean((2, 4))
+            edge = np.zeros_like(m)
+            edge[:, [0, -1], :] = 1
+            edge[:, :, [0, -1]] = 1
+            import torch
+
+            return {"last": torch.stack([m, torch.as_tensor(edge)], -1)}
+
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(1, 1, 100, 130)).astype("float32")
+    valid = np.ones((100, 130), bool)
+    f0, _, _ = embed_raster(Fake(), x, valid, tile=96, batch_size=4, patch=16)
+    f1, v1, n1 = embed_raster(Fake(), x, valid, tile=96, batch_size=4, patch=16, margin=1)
+    h, w = 100 // 16, 130 // 16
+    np.testing.assert_allclose(f1["last"][:h, :w, 0], f0["last"][:h, :w, 0], atol=1e-3)
+    assert f1["last"][:h, :w, 1].max() == 0 and f0["last"][:h, :w, 1].max() == 1
+    assert v1[:h, :w].min() == 1

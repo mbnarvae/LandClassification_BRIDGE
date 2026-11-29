@@ -46,44 +46,55 @@ def dense_map(
     batch_size: int = 8,
     project: Callable[[int, np.ndarray], np.ndarray] | None = None,
     progress: Callable[[int, int], None] | None = None,
+    margin: int = 0,
 ) -> dict:
     """Sliding-window token maps.
 
     ``x``: (C, T, H, W) standardised image (gaps already filled). ``embed(xb)`` takes a (B, C, T, tile, tile)
     float32 batch and returns ``{layer: (B, tile/P, tile/P, D)}`` arrays. ``project(layer, a)`` maps the last
     axis D → d (e.g. PCA) batch by batch, so full-width features are never held for the whole image.
+    ``margin`` (tokens): tiles overlap and only their central ``tile/P − 2·margin`` tokens are kept, so no
+    kept token sits at a tile edge with truncated context (0 = abutting tiles, as in EXP005; seams then show
+    in the maps: EXP009 measured feature steps 1.5–1.9× larger across seams than inside tiles at 120 m).
     Returns ``{layer: (Hc, Wc, d)}`` float32.
     """
     C, T, H, W = x.shape
     Hc, Wc, pad0 = dense_geometry(H, W, stride, P)
     k, g = P // stride, tile // P
+    keep = g - 2 * margin
+    if keep < 1:
+        raise ValueError(f"margin {margin} leaves no token of a {g}-token tile")
+    step = keep * P
+    m = margin * P
     shifts = list(range(0, P, stride))
     plan = {}
     for oy in shifts:
         for ox in shifts:
             ny, nx = _tokens_needed(Hc, oy, stride, k), _tokens_needed(Wc, ox, stride, k)
-            plan[(oy, ox)] = (ny, nx, -(-ny // g), -(-nx // g))  # token rows/cols, tile rows/cols
-    need_h = max(max(oy + th * tile for (oy, _), (_, _, th, _) in plan.items()), pad0 + H)
-    need_w = max(max(ox + tw * tile for (_, ox), (_, _, _, tw) in plan.items()), pad0 + W)
+            plan[(oy, ox)] = (ny, nx, -(-ny // keep), -(-nx // keep))  # token rows/cols, tile rows/cols
+    # image at (pad0 + m) in the padded array: kept token t of tile a starts at image pixel
+    # oy + a·step + t·P − pad0
+    need_h = max(max(oy + (th - 1) * step + tile for (oy, _), (_, _, th, _) in plan.items()), m + pad0 + H)
+    need_w = max(max(ox + (tw - 1) * step + tile for (_, ox), (_, _, _, tw) in plan.items()), m + pad0 + W)
     xp = np.zeros((C, T, need_h, need_w), np.float32)
-    xp[:, :, pad0 : pad0 + H, pad0 : pad0 + W] = x
+    xp[:, :, m + pad0 : m + pad0 + H, m + pad0 : m + pad0 + W] = x
     out: dict = {}
     done, total = 0, sum(th * tw for (_, _, th, tw) in plan.values())
     for (oy, ox), (ny, nx, th, tw) in plan.items():
-        origins = [(oy + a * tile, ox + b * tile, a, b) for a in range(th) for b in range(tw)]
+        origins = [(oy + a * step, ox + b * step, a, b) for a in range(th) for b in range(tw)]
         grids: dict = {}
         for s in range(0, len(origins), batch_size):
             batch = origins[s : s + batch_size]
             xb = np.stack([xp[:, :, r : r + tile, c : c + tile] for r, c, _, _ in batch])
             feats = embed(xb)
             for ly, f in feats.items():
-                f = np.asarray(f, np.float32)
+                f = np.asarray(f, np.float32)[:, margin : margin + keep, margin : margin + keep]
                 if project is not None:
                     f = project(ly, f)
                 if ly not in grids:
-                    grids[ly] = np.zeros((th * g, tw * g, f.shape[-1]), np.float32)
+                    grids[ly] = np.zeros((th * keep, tw * keep, f.shape[-1]), np.float32)
                 for n, (_, _, a, b) in enumerate(batch):
-                    grids[ly][a * g : (a + 1) * g, b * g : (b + 1) * g] = f[n]
+                    grids[ly][a * keep : (a + 1) * keep, b * keep : (b + 1) * keep] = f[n]
             done += len(batch)
             if progress:
                 progress(done, total)
