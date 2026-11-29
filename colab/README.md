@@ -11,7 +11,7 @@ The whole frozen-FM pipeline (what runs where, inputs → outputs) is in `docs/s
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mbnarvae/LandClassification_BRIDGE/blob/glance-modis/colab/exp009_fm_patterns.ipynb)
 
-Ten frozen encoders (8 HLS encoders + THOR + OlmoEarth, three Python environments) on 2 test sites + 5 Andean
+Nine frozen encoders (7 HLS encoders + THOR + OlmoEarth; SSL4EO-L dropped, three Python environments) on 2 test sites + 5 Andean
 transects. 480 m stage: clusters vs national ecosystem / land-cover maps, WorldCover and MODIS IGBP (official,
 run 1, run 2). 120 m stage (≥ 3000 m): fine clusters + Ward tree, profiled against every reference to decide
 páramo / puna sub-classes. No Earth Engine: imagery is built on Colab from STAC (HLS: NASA CMR, Earthdata login in

@@ -386,48 +386,53 @@ def load_s2_block(cfg: dict, items: list, box):
     return a
 
 
+def image_complete(path: Path) -> bool:
+    """A composite is complete when the assembled file exists and no block folder / legacy .done remains."""
+    return path.exists() and not blocks_dir(path).exists() and not path.with_suffix(".done").exists()
+
+
+def blocks_dir(path: Path) -> Path:
+    return path.with_name(path.stem + "_blocks")
+
+
 def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None) -> None:
-    """Seasonal medians, block by block (resumable through ``<path>.done``) → int16 GeoTIFF, fill −9999,
-    bands = season × band. ``keep_block(box)`` False → block left as fill (outside the zone)."""
+    """Seasonal medians, block by block → int16 GeoTIFF, fill −9999, bands = season × band.
+    ``keep_block(box)`` False → block left as fill (outside the zone).
+
+    Drive-safe (2026-11-29): editing one compressed GeoTIFF in place on the Drive mount corrupted tiles
+    (ZIPDecode errors). Each finished block is now its own .npy in ``<stem>_blocks/`` (written locally, then
+    moved: a block is either complete or absent, so a disconnect loses at most one block); when all blocks
+    exist the GeoTIFF is assembled on the local disk and copied to its place in one go."""
+    import shutil
+    import tempfile
+
     import rasterio
     from odc.geo.geobox import GeoboxTiles
-
-    from bridge_lc.data.stac import CMR_LPCLOUD  # noqa: F401  (import check)
 
     sc = cfg["hls"] if source == "hls" else cfg["s2"]
     seasons = list(cfg["hls"]["seasons"])
     names = [f"{ss}_{b}" for ss in seasons for b in sc["bands"]]
     fill = cfg["imagery"]["fill"]
-    done_path = path.with_suffix(".done")
-    if not path.exists():
-        prof = dict(
-            driver="GTiff",
-            height=box.shape[0],
-            width=box.shape[1],
-            count=len(names),
-            dtype="int16",
-            crs=str(box.crs),
-            transform=box.affine,
-            nodata=fill,
-            compress="deflate",
-            tiled=True,
-            blockxsize=256,
-            blockysize=256,
-            BIGTIFF="IF_SAFER",
-        )
-        with rasterio.open(path, "w", **prof) as dst:
-            dst.descriptions = tuple(names)
-        done_path.write_text("")
-    done = set(done_path.read_text().split())
-    ll = box.extent.to_crs("EPSG:4326").boundingbox
-    items = {
-        ss: search_items(cfg, source, (ll.left, ll.bottom, ll.right, ll.top), *season_dates(cfg, ss))
-        for ss in seasons
-    }
-    print(f"    {path.name}: " + ", ".join(f"{k} {len(v)} items" for k, v in items.items()), flush=True)
+    legacy = path.with_suffix(".done")
+    if legacy.exists():  # partial file from the in-place writer: not trusted
+        print(f"    {path.name}: partial file from the old writer, starting again", flush=True)
+        path.unlink(missing_ok=True)
+        legacy.unlink()
+    bdir = blocks_dir(path)
+    bdir.mkdir(parents=True, exist_ok=True)
     bp = cfg["imagery"]["block_px"]
     tiles = GeoboxTiles(box, (bp, bp))
-    todo = [ix for ix in np.ndindex(*tiles.shape) if f"{ix[0]}_{ix[1]}" not in done]
+    keys = [f"{ix[0]}_{ix[1]}" for ix in np.ndindex(*tiles.shape)]
+    have = {q.stem for q in bdir.iterdir() if q.suffix in (".npy", ".skip")}
+    todo = [ix for ix, k in zip(np.ndindex(*tiles.shape), keys, strict=True) if k not in have]
+    if todo:
+        ll = box.extent.to_crs("EPSG:4326").boundingbox
+        items = {
+            ss: search_items(cfg, source, (ll.left, ll.bottom, ll.right, ll.top), *season_dates(cfg, ss))
+            for ss in seasons
+        }
+        print(f"    {path.name}: " + ", ".join(f"{k} {len(v)} items" for k, v in items.items()), flush=True)
+        print(f"    {len(todo)} of {len(keys)} blocks to do", flush=True)
     loader = load_hls_block if source == "hls" else load_s2_block
     t0 = time.time()
     for n, ix in enumerate(todo, 1):
@@ -445,16 +450,81 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
                 frames.append(
                     np.where(np.isfinite(m), np.clip(np.round(m), -32000, 32000), fill).astype("int16")
                 )
-            r0, c0 = ix[0] * bp, ix[1] * bp
-            with rasterio.open(path, "r+") as dst:
-                dst.write(
-                    np.concatenate(frames), window=rasterio.windows.Window(c0, r0, b.shape[1], b.shape[0])
-                )
-        with open(done_path, "a") as fh:
-            fh.write(key + "\n")
+            with tempfile.NamedTemporaryFile(suffix=".npy", delete=False) as tf:
+                np.save(tf, np.concatenate(frames))
+            part = bdir / f"{key}.part"
+            shutil.copyfile(tf.name, part)  # copy under a temporary name, then rename: never half a block
+            Path(tf.name).unlink()
+            part.replace(bdir / f"{key}.npy")
+        else:
+            (bdir / f"{key}.skip").write_text("")
         if n % 10 == 0 or n == len(todo):
             print(f"    {n}/{len(todo)} blocks, {time.time() - t0:.0f} s", flush=True)
-    done_path.unlink()
+    # assemble locally, copy once
+    prof = dict(
+        driver="GTiff",
+        height=box.shape[0],
+        width=box.shape[1],
+        count=len(names),
+        dtype="int16",
+        crs=str(box.crs),
+        transform=box.affine,
+        nodata=fill,
+        compress="deflate",
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        BIGTIFF="IF_SAFER",
+    )
+    with tempfile.TemporaryDirectory() as td:
+        local = Path(td) / path.name
+        with rasterio.open(local, "w", **prof) as dst:
+            dst.descriptions = tuple(names)
+            for ix in np.ndindex(*tiles.shape):
+                q = bdir / f"{ix[0]}_{ix[1]}.npy"
+                if q.exists():
+                    a = np.load(q)
+                    dst.write(
+                        a, window=rasterio.windows.Window(ix[1] * bp, ix[0] * bp, a.shape[2], a.shape[1])
+                    )
+        tmp = path.with_name(path.stem + ".copying.tif")
+        shutil.copyfile(local, tmp)
+        tmp.replace(path)
+    if not verify_image(path):
+        path.unlink()
+        sys.exit(f"{path} is corrupt after copying to its place; blocks kept in {bdir}, run again")
+    shutil.rmtree(bdir)
+    print(f"    {path.name} assembled ({path.stat().st_size / 1e6:.0f} MB)", flush=True)
+
+
+def verify_image(path: Path) -> bool:
+    """Decode every internal tile of a GeoTIFF; False if any tile fails (e.g. ZIPDecode error)."""
+    import rasterio
+
+    try:
+        with rasterio.open(path) as f:
+            for _, w in f.block_windows(1):
+                f.read(window=w)
+        return True
+    except Exception as e:  # noqa: BLE001 - any decode / IO error means the file is not usable
+        print(f"    {path.name}: {str(e).splitlines()[0][:120]}", flush=True)
+        return False
+
+
+def step_verify(cfg: dict, only=None) -> None:
+    """Check every HLS / Sentinel-2 composite; delete corrupt or partial ones so hls / s2 rebuild them."""
+    for site in selected(cfg, only):
+        for src in ("hls", "s2"):
+            path = site_out(cfg, site["id"]) / f"{src}_{cfg['year']}.tif"
+            if not path.exists():
+                continue
+            if not image_complete(path):
+                print(f"[{site['id']}] {path.name}: in progress (blocks folder or old .done), left to {src}")
+                continue
+            ok = verify_image(path)
+            print(f"[{site['id']}] {path.name}: {'OK' if ok else 'CORRUPT, deleted'}", flush=True)
+            if not ok:
+                path.unlink()
 
 
 def block_test(cfg: dict, g: dict, mask_name: str):
@@ -478,7 +548,7 @@ def step_hls(cfg: dict, only=None) -> None:
     for site in selected(cfg, only):
         g = load_grid(cfg, site["id"])
         path = site_out(cfg, site["id"]) / f"hls_{cfg['year']}.tif"
-        if path.exists() and not path.with_suffix(".done").exists():
+        if image_complete(path):
             print(f"[{site['id']}] {path.name} complete, skipping")
             continue
         print(f"[{site['id']}] HLS {cfg['year']}", flush=True)
@@ -494,7 +564,7 @@ def step_s2(cfg: dict, only=None) -> None:
             continue
         g = load_grid(cfg, site["id"])
         path = site_out(cfg, site["id"]) / f"s2_{cfg['year']}.tif"
-        if path.exists() and not path.with_suffix(".done").exists():
+        if image_complete(path):
             print(f"[{site['id']}] {path.name} complete, skipping")
             continue
         print(f"[{site['id']}] Sentinel-2 {cfg['year']}", flush=True)
@@ -1532,7 +1602,19 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "step",
-        choices=["sites", "hls", "s2", "refs", "pack", "embed", "analyze", "dense", "fine_refs", "atlas"],
+        choices=[
+            "sites",
+            "hls",
+            "s2",
+            "verify",
+            "refs",
+            "pack",
+            "embed",
+            "analyze",
+            "dense",
+            "fine_refs",
+            "atlas",
+        ],
     )
     ap.add_argument("--models", default="main", help="main | thor | olmoearth | all | comma-separated names")
     ap.add_argument("--sites", default=None, help="comma-separated site ids (default: all)")

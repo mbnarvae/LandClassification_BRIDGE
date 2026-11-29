@@ -90,8 +90,9 @@ models:
     - terramind_v1_base
     - dofa_base
     - dofa_large
-    - satlas_swin_b_landsat      # reference encoders: own pretraining scaling differs (HLS statistics used)
-    - ssl4eol_resnet50
+    - satlas_swin_b_landsat      # reference encoder: own pretraining scaling differs (HLS statistics used)
+    # ssl4eol_resnet50 dropped 2026-11-29: not instantiable on Colab (terratorch 1.2.11 / torchgeo 0.8.1) and
+    # not a priority for the user; it ran on the Mac and can be added back here
   thor:   # .venv-thor, terratorch 1.2.5 + thor_terratorch_ext, HLS input, THOR pretraining statistics
     - thor_v1_base
   olmoearth:   # .venv-olmoearth, olmoearth-pretrain 0.1.2, Sentinel-2 L2A input
@@ -141,7 +142,7 @@ fine:
   olmoearth: {patch_size: 4, out_patch: 12, tile: 96}   # 40 m tokens; 12 px at 10 m = 120 m cell
   models:                  # all by default; drop the slowest if Colab time runs short (see dense_timing.csv)
     main: [prithvi_eo2_300_tl, prithvi_eo2_600_tl, terramind_v1_small, terramind_v1_base, dofa_base, dofa_large,
-           satlas_swin_b_landsat, ssl4eol_resnet50]
+           satlas_swin_b_landsat]
     thor: [thor_v1_base]
     olmoearth: [olmoearth_v1_2_base]
   worldcover_classes: {10: tree, 20: shrub, 30: grass, 40: crop, 50: built, 60: bare, 70: snow, 80: water,
