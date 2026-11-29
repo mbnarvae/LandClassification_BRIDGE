@@ -47,12 +47,60 @@ def _load_script(name: str, file: str):
     return mod
 
 
-def load_cfg(inputs: str | None = None, out: str | None = None) -> dict:
+def load_cfg(inputs: str | None = None, out: str | None = None, year: int | None = None) -> dict:
+    """Experiment config; ``year`` = imagery period other than the base year (outputs get a ``_y<year>``
+    suffix, references stay those of the base year)."""
     cfg = load_yaml(CFG_PATH)
+    cfg["base_year"] = cfg["year"]
+    if year:
+        cfg["year"] = int(year)
     cfg["out"] = Path(out).expanduser() if out else REPO_ROOT / cfg["output_dir"]
     cfg["inputs"] = Path(inputs).expanduser() if inputs else cfg["out"]
     cfg["out"].mkdir(parents=True, exist_ok=True)
     return cfg
+
+
+def period_mask(cfg: dict, d, col: str) -> np.ndarray:
+    """Rows of ``d`` whose reference ``col`` represents a year close enough to the base imagery year."""
+    from bridge_lc.evaluation.period import in_period, reference_years
+
+    pc = cfg["period"]
+    if col not in pc["targets"]:
+        return np.ones(len(d), bool)
+    get = lambda c: d[c].to_numpy() if c in d else None  # noqa: E731
+    y, k = reference_years(
+        col,
+        d.country.to_numpy(),
+        pc["sources"],
+        pc["targets"],
+        get("grp_nat"),
+        get("grp_lc"),
+        get("grp_eco"),
+        imagery_year=cfg["base_year"],
+    )
+    return in_period(y, k, cfg["base_year"], pc["max_gap_years"])
+
+
+def ysuf(cfg: dict, year: int | None = None) -> str:
+    y = year or cfg["year"]
+    return "" if y == cfg["base_year"] else f"_y{y}"
+
+
+def emb_path(cfg: dict, sid: str, name: str, year: int | None = None) -> Path:
+    return cfg["out"] / sid / f"emb_{name}{ysuf(cfg, year)}.npz"
+
+
+def dense_path(cfg: dict, sid: str, name: str, k: int, year: int | None = None) -> Path:
+    return cfg["out"] / "fine" / sid / f"dense_{name}{ysuf(cfg, year)}_s{k}.npz"
+
+
+def hls_path(cfg: dict, sid: str, year: int | None = None) -> Path:
+    return site_in(cfg, sid) / f"hls_{year or cfg['year']}.tif"
+
+
+def olmo_dates(cfg: dict) -> list:
+    """OlmoEarth input dates (day, month 0–11) in the imagery year being processed."""
+    return [[d, m, cfg["year"]] for d, m, _ in cfg["olmoearth"]["dates"]]
 
 
 def site_in(cfg: dict, sid: str) -> Path:
@@ -813,7 +861,7 @@ def step_points(cfg: dict, only=None) -> None:
                 "lat": soil.lat_wgs84.to_numpy(),
                 **props,
             }
-        ).assign(label=lambda t: t.label_raw.map(s["classes"]))
+        ).assign(label=lambda t: t.label_raw.map(s["classes"]), year_start=s["year"], year_end=s["year"])
     )
     # GLanCE training points with a segment overlapping the analysis years
     gl = pc["glance"]
@@ -828,6 +876,8 @@ def step_points(cfg: dict, only=None) -> None:
                 "group": gp.country.astype(str).to_numpy(),
                 "label_raw": gp.l2.astype(str).to_numpy(),
                 "label": gp.l1.astype(str).to_numpy(),
+                "year_start": gp.Start_Year.to_numpy(),
+                "year_end": gp.End_Year.to_numpy(),
                 "lon": gp.geometry.x.to_numpy(),
                 "lat": gp.geometry.y.to_numpy(),
             }
@@ -936,7 +986,7 @@ def build_embedder(cfg: dict, name: str, dev: str):
     if name in cfg["olmoearth"]:
         o = cfg["olmoearth"]
         return OlmoEarthEmbedder(
-            name, n_frames=len(cfg["hls"]["seasons"]), dates=o["dates"], device=dev, **o[name]
+            name, n_frames=len(cfg["hls"]["seasons"]), dates=olmo_dates(cfg), device=dev, **o[name]
         ), "s2"
     return PatchEmbedder(
         name, n_frames=len(cfg["hls"]["seasons"]), bands=cfg["hls"]["bands"], device=dev
@@ -960,9 +1010,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
     timing = []
     for name in models:
         mg = tile_margin(cfg, name)
-        todo = [
-            s for s in selected(cfg, only) if not is_current(site_out(cfg, s["id"]) / f"emb_{name}.npz", mg)
-        ]
+        todo = [s for s in selected(cfg, only) if not is_current(emb_path(cfg, s["id"], name), mg)]
         if not todo:
             print(f"[{name}] embeddings exist for all sites, skipping", flush=True)
             continue
@@ -977,7 +1025,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
             fill = cfg["imagery"]["fill"]
             if src == "hls":  # whole site
                 tile, patch = em["tile"], P
-                pieces = [(site_in(cfg, site["id"]) / f"hls_{cfg['year']}.tif", 0, 0)]
+                pieces = [(hls_path(cfg, site["id"]), 0, 0)]
             else:  # Sentinel-2 at 10 m
                 tile = em["tile_olmoearth"]
                 patch = P * cfg["hls"]["resolution_m"] // cfg["s2"]["resolution_m"]
@@ -1004,7 +1052,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                     feats[ly][r0 : r0 + h, c0 : c0 + w] = v[:h, :w]
                 vfrac[r0 : r0 + h, c0 : c0 + w] = vf[:h, :w]
                 n += nt
-            path = site_out(cfg, site["id"]) / f"emb_{name}.npz"
+            path = emb_path(cfg, site["id"], name)
             tmp = path.with_name(path.stem + ".tmp.npz")
             np.savez(tmp, valid_frac=vfrac, margin=mg, **{f"layer{ly}": v for ly, v in feats.items()})
             tmp.rename(path)
@@ -1028,12 +1076,12 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
 
 
 # --------------------------------------------------------------------------- analyze
-def spectral_features(cfg: dict, sid: str, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+def spectral_features(cfg: dict, sid: str, rows: np.ndarray, cols: np.ndarray, year=None) -> np.ndarray:
     """Baseline: patch means of the 12 HLS bands (dry + wet) and of NDVI per season."""
     import rasterio
 
     P, fill = cfg["patch_px"], cfg["imagery"]["fill"]
-    with rasterio.open(site_in(cfg, sid) / f"hls_{cfg['year']}.tif") as f:
+    with rasterio.open(hls_path(cfg, sid, year)) as f:
         x = f.read().astype("float32")
     x[x == fill] = np.nan
     C, H, W = x.shape
@@ -1050,7 +1098,7 @@ def spectral_features(cfg: dict, sid: str, rows: np.ndarray, cols: np.ndarray) -
     return m[:, rows, cols].T
 
 
-def feature_table(cfg: dict, d) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+def feature_table(cfg: dict, d, year=None) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """{features name: (X for the rows of ``d``, valid mask)}: every embedding found + spectral baseline."""
     out = {}
     names = [m for v in cfg["models"].values() for m in v]
@@ -1058,7 +1106,7 @@ def feature_table(cfg: dict, d) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         per_layer, ok = {}, np.zeros(len(d), bool)
         found = False
         for sid, idx in d.groupby("site").indices.items():
-            p = cfg["out"] / sid / f"emb_{name}.npz"
+            p = emb_path(cfg, sid, name, year)
             if not p.exists():
                 continue
             found = True
@@ -1074,7 +1122,7 @@ def feature_table(cfg: dict, d) -> dict[str, tuple[np.ndarray, np.ndarray]]:
                 out[f"{name}_{k.replace('layer', 'l')}"] = (a, ok)
     X = np.zeros((len(d), 14), "float32")
     for sid, idx in d.groupby("site").indices.items():
-        X[idx] = spectral_features(cfg, sid, d.r.to_numpy()[idx], d.c.to_numpy()[idx])
+        X[idx] = spectral_features(cfg, sid, d.r.to_numpy()[idx], d.c.to_numpy()[idx], year)
     out["spectral"] = (np.nan_to_num(X), np.isfinite(X).all(1))
     return out
 
@@ -1158,7 +1206,8 @@ def step_analyze(cfg: dict) -> None:
     refs = {}
     for r in an["references"]:
         v = d[r]
-        refs[r] = v.where(v.notna() & (v.astype(str) != "-1")).astype(object).to_numpy()
+        ok = v.notna() & (v.astype(str) != "-1") & period_mask(cfg, d, r)  # period rule (config `period`)
+        refs[r] = v.where(ok).astype(object).to_numpy()
     sites = d.site.to_numpy()
     score_rows, lean_rows = [], []
     clus = {}
@@ -1289,7 +1338,7 @@ def fit_pca_from_patches(cfg: dict, name: str, layers) -> dict:
         return out
     samples = {ly: [] for ly in layers}
     for site in cfg["sites"]:
-        e = cfg["out"] / site["id"] / f"emb_{name}.npz"
+        e = emb_path(cfg, site["id"], name)
         if not e.exists():  # PCA should see every site: run `embed` for all sites before `dense`
             print(
                 f"[{name}] WARNING: no 480 m embeddings for {site['id']}, PCA fitted without it", flush=True
@@ -1347,7 +1396,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
             (s, k)
             for s in sites
             for k in range(len(load_grid(cfg, s["id"])["segments"]))
-            if not is_current(fine_dir(cfg, s["id"]) / f"dense_{name}_s{k}.npz", tile_margin(cfg, name, True))
+            if not is_current(dense_path(cfg, s["id"], name, k), tile_margin(cfg, name, True))
         ]
         if not todo:
             print(f"[{name}] dense features exist, skipping", flush=True)
@@ -1359,7 +1408,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 "patch_size": f["olmoearth"]["patch_size"],
                 "out_patch": f["olmoearth"]["out_patch"],
             }
-            model = OlmoEarthEmbedder(name, n_frames=T, dates=cfg["olmoearth"]["dates"], device=dev, **o)
+            model = OlmoEarthEmbedder(name, n_frames=T, dates=olmo_dates(cfg), device=dev, **o)
             pcas, ppath = None, cfg["out"] / "fine" / f"pca_{name}_m{tile_margin(cfg, name, True)}.npz"
         else:
             model = PatchEmbedder(name, n_frames=T, bands=cfg["hls"]["bands"], device=dev)
@@ -1383,9 +1432,7 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 x = read_window(ipath, r0 * q, r1 * q, c0 * q, c1 * q)
                 fill = cfg["imagery"]["fill"]
             else:
-                x = read_window(
-                    site_in(cfg, site["id"]) / f"hls_{cfg['year']}.tif", r0 * P, r1 * P, c0 * P, c1 * P
-                )
+                x = read_window(hls_path(cfg, site["id"]), r0 * P, r1 * P, c0 * P, c1 * P)
                 fill = cfg["imagery"]["fill"]
             C = x.shape[0] // T
             H, W = x.shape[1:]
@@ -1442,7 +1489,8 @@ def step_dense(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 )
                 vf = window_valid_frac(valid, stride, P)
             del x
-            path = fine_dir(cfg, site["id"]) / f"dense_{name}_s{k}.npz"
+            fine_dir(cfg, site["id"])
+            path = dense_path(cfg, site["id"], name, k)
             tmp = path.with_name(path.stem + ".tmp.npz")
             np.savez(
                 tmp,
@@ -1546,7 +1594,7 @@ def step_fine_refs(cfg: dict, only=None) -> None:
     print(f"→ fine/cells.parquet: {len(allc)} cells ≥ {cfg['fine']['cell_min_elevation_m']} m")
 
 
-def fine_features(cfg: dict, c) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+def fine_features(cfg: dict, c, year=None) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """{features: (X, valid)} for the rows of the cell table ``c``: every dense file found + spectral."""
     names = [m for v in cfg["fine"]["models"].values() for m in v]
     out = {}
@@ -1554,7 +1602,7 @@ def fine_features(cfg: dict, c) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     for name in names:
         per, ok, found = {}, np.zeros(len(c), bool), False
         for (sid, k), idx in groups.items():
-            p = cfg["out"] / "fine" / sid / f"dense_{name}_s{k}.npz"
+            p = dense_path(cfg, sid, name, k, year)
             if not p.exists():
                 continue
             found = True
@@ -1574,7 +1622,7 @@ def fine_features(cfg: dict, c) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     for (sid, k), idx in groups.items():
         g = load_grid(cfg, sid)
         r0, r1, c0, c1 = g["segments"][k]
-        x = read_window(site_in(cfg, sid) / f"hls_{cfg['year']}.tif", r0 * P, r1 * P, c0 * P, c1 * P)
+        x = read_window(hls_path(cfg, sid, year), r0 * P, r1 * P, c0 * P, c1 * P)
         x = x.astype("float32")
         x[x == fill] = np.nan
         nb = len(b)
@@ -1881,9 +1929,10 @@ def subclasses(cfg: dict, t, enc: dict, key: list[str], soil, scale: str, min_n:
     rows, agree, labels = [], [], {}
     rng = np.random.default_rng(dp["seed"])
     for by in sc["by"]:
-        vc = t[by].value_counts()
+        strata = t[by].astype(object).where(period_mask(cfg, t, by))  # period rule on the stratifier
+        vc = strata.value_counts()
         for cls in vc[vc >= min_n].index:
-            idx = np.flatnonzero((t[by] == cls).to_numpy())
+            idx = np.flatnonzero((strata == cls).to_numpy())
             labs = {}
             for fname, X in enc.items():
                 Z = X[idx]
@@ -1975,6 +2024,13 @@ def step_deep(cfg: dict, only=None) -> None:
     sets = {k: X[common] for k, (X, _) in sets.items()}
     print(f"[deep] 480 m: {len(sets)} feature sets, {len(d)} patches valid for all", flush=True)
     folds = site_block_folds(d.site, d.x, d.y, dp["block_m"], dp["n_folds"], dp["seed"])
+    per_ok = {
+        t: period_mask(cfg, d, t) for t in set(dp["probe_targets"]) | set(dp["boundary_refs"]) if t in d
+    }
+    for t, m in sorted(per_ok.items()):
+        out = int((d[t].notna() & ~m).sum())
+        if out:
+            print(f"  period rule: {t}: {out} of {int(d[t].notna().sum())} labelled patches out of period")
     rows, adj_rows, bnd_rows = [], [], []
     a_idx, b_idx = neighbour_pairs(d.r, d.c, d.site)
     for fname, X in sets.items():
@@ -1982,8 +2038,16 @@ def step_deep(cfg: dict, only=None) -> None:
         for target in dp["probe_targets"]:
             if target not in d:
                 continue
-            r = probe_cv(X, d[target].to_numpy(), folds, seed=dp["seed"], **pkw)
-            rows.append({"features": fname, "target": target, **{k: v for k, v in r.items() if k != "pred"}})
+            y = d[target].astype(object).where(per_ok[target]).to_numpy()
+            r = probe_cv(X, y, folds, seed=dp["seed"], **pkw)
+            rows.append(
+                {
+                    "features": fname,
+                    "target": target,
+                    "n_out_of_period": int((d[target].notna() & ~per_ok[target]).sum()),
+                    **{k: v for k, v in r.items() if k != "pred"},
+                }
+            )
         for pair in dp["adjudicate_pairs"]:
             o, b = cfg["references"]["disagreement"][pair]
             r = adjudicate(
@@ -2018,7 +2082,8 @@ def step_deep(cfg: dict, only=None) -> None:
                     }
                 )
         for ref in dp["boundary_refs"]:
-            bnd_rows.append({"features": fname, "reference": ref, **boundary_auc(X, d[ref], a_idx, b_idx)})
+            lab = d[ref].astype(object).where(per_ok[ref]).to_numpy()
+            bnd_rows.append({"features": fname, "reference": ref, **boundary_auc(X, lab, a_idx, b_idx)})
         print(f"  {fname}: probes, adjudication, boundaries ({time.time() - t0:.0f} s)", flush=True)
     probes = pd.DataFrame(rows)
     probes.to_csv(odir / "probes_480m.csv", index=False)
@@ -2030,7 +2095,10 @@ def step_deep(cfg: dict, only=None) -> None:
     pts = pd.read_parquet(cfg["inputs"] / "points.parquet")
     pts = pts[pts.site.isin(only)] if only else pts
     prow = []
-    gl = pts[(pts.dataset == "glance") & pts.in_zone].reset_index(drop=True)
+    from bridge_lc.evaluation.period import interval_contains
+
+    gl = pts[(pts.dataset == "glance") & pts.in_zone]
+    gl = gl[interval_contains(gl.year_start, gl.year_end, cfg["base_year"])].reset_index(drop=True)
     if len(gl):
         gs = with_baselines(cfg, gl, feature_table(cfg, gl))
         ok = np.logical_and.reduce([v for _, v in gs.values()])
@@ -2051,15 +2119,31 @@ def step_deep(cfg: dict, only=None) -> None:
     soil_all = pts[pts.dataset == "soil"].reset_index(drop=True)
     sprop_rows = []
     sub_rows, agree_rows = [], []
-    if len(soil_all):
+    syear = cfg["points"]["soil"]["year"]
+    fyear = None if abs(syear - cfg["base_year"]) <= cfg["period"]["max_gap_years"]["field"] else syear
+    names = [m for v in cfg["models"].values() for m in v]
+    have = len(soil_all) and any(
+        emb_path(cfg, sid, m, fyear).exists() for sid in soil_all.site.unique() for m in names
+    )
+    if len(soil_all) and not have:
+        print(
+            f"[deep] soil survey {syear}: out of the {cfg['base_year']} period and no {syear} embeddings;"
+            f" build them with --year {syear} --sites {','.join(soil_all.site.unique())} (notebook)"
+        )
+    elif len(soil_all):
+        if fyear:
+            print(f"[deep] soil survey {syear}: compared with {syear} imagery (period rule)", flush=True)
         s480 = soil_all[soil_all.r >= 0].reset_index(drop=True)
-        r1, r2 = soil_tests(cfg, s480, with_baselines(cfg, s480, feature_table(cfg, s480)), "480m")
+        f480 = feature_table(cfg, s480, year=fyear)
+        r1, r2 = soil_tests(cfg, s480, with_baselines(cfg, s480, f480), f"480m_{syear if fyear else 'base'}")
         prow += r1
         sprop_rows += r2
         s120 = soil_all[soil_all.segment >= 0].reset_index(drop=True)
-        f120 = fine_features(cfg, s120)
+        f120 = fine_features(cfg, s120, year=fyear)
         if len(last_layers(f120)):
-            r1, r2 = soil_tests(cfg, s120, with_baselines(cfg, s120, f120), "120m")
+            r1, r2 = soil_tests(
+                cfg, s120, with_baselines(cfg, s120, f120), f"120m_{syear if fyear else 'base'}"
+            )
             prow += r1
             sprop_rows += r2
     pd.DataFrame(prow).to_csv(odir / "points_probes.csv", index=False)
@@ -2155,6 +2239,7 @@ def main() -> None:
     ap.add_argument("--inputs", default=None, help="folder with <site>/hls_*.tif, patches.parquet (Colab)")
     ap.add_argument("--out", default=None, help="output folder (default data/processed/exp009)")
     ap.add_argument("--batch-size", type=int, default=None)
+    ap.add_argument("--year", type=int, default=None, help="imagery period other than config `year`")
     ap.add_argument("--amp", action="store_true", default=None)
     ap.add_argument("--device", default=None, help="cuda | mps | cpu (default: best available)")
     a = ap.parse_args()
@@ -2162,7 +2247,7 @@ def main() -> None:
         import os
 
         os.environ["EXP009_DEVICE"] = a.device
-    cfg = load_cfg(a.inputs, a.out)
+    cfg = load_cfg(a.inputs, a.out, a.year)
     only = a.sites.split(",") if a.sites else None
     if a.step == "embed":
         step_embed(cfg, model_groups(cfg, a.models), only, a.batch_size, a.amp)

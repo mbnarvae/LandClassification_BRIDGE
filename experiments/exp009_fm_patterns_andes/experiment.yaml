@@ -12,6 +12,33 @@ data_root: ~/Documents/Analisis_NoahMP/Organized_Database
 output_dir: data/processed/exp009
 year: 2020          # both MODIS rebuilds exist, WorldCover 2020, HLS with Landsat 8 + Sentinel-2
 
+# ---- Period (decided 2026-11-29) ---------------------------------------------------------------------------------
+# Frozen features describe the imagery year; a reference is compared only if the year it represents is close
+# enough (user: no 2008 map against 2026 imagery). Gap allowed by kind: land cover / use changes fast, ecosystem
+# maps describe slower units, field observations describe one date. Rows outside their gap are left out of that
+# comparison (counted as n_out_of_period). A reference far from the base year can get its own imagery period
+# (`--year`, outputs suffixed _y<year>; e.g. the 2025 soil survey).
+period:
+  max_gap_years: {land_cover: 3, ecosystem: 5, field: 1}
+  sources:                                    # year each source represents, per country where it differs
+    land_cover: {kind: land_cover, year: {ECU: 2020, COL: 2018, PER: 2015}}   # = references.national.compare_edition
+    ecosystem: {kind: ecosystem, year: {ECU: 2013, COL: 2024, PER: 2018}}     # MAATE 2013, IDEAM 2024, MINAM 2018
+    col_paramo_25k: {kind: land_cover, year: 2011}       # IDEAM páramo cover 1:25k 2010–2012
+    bofedal_inventory: {kind: ecosystem, year: 2021}     # INAIGEM 2023 edition, Sentinel-1/2 imagery of 2021
+    worldcover: {kind: land_cover, year: 2020}
+    igbp: {kind: land_cover, year: 2020}
+  targets:                                     # reference column → source ("composite": source that decided)
+    grp_lc: land_cover
+    grp_eco: ecosystem
+    eco_label: ecosystem
+    wet_flag: ecosystem
+    grp_nat: composite
+    worldcover: worldcover
+    igbp_official: igbp
+    igbp_run1: igbp
+    igbp_run2: igbp
+    igbp_run2p: igbp
+
 # ---- Sites ------------------------------------------------------------------------------------------------------
 # Two test sites (EXP003 rectangles) + five west–east transects across the ≥ 1500 m zone. Transects are 448 px
 # (2 tiles of 224 px, 13.44 km) tall, centred on `lat`; `lon` = west and east ends (zone edges at that latitude,
@@ -176,6 +203,7 @@ points:
     id: Puntos
     group_by: ACH                  # catchment: points are held out one catchment at a time
     depth: "0-20"                  # one sample per point (the other depths exist at 24 points only)
+    year: 2025                     # survey year: compared with 2025 imagery (period rule, kind field)
     label: Cobertura
     classes:                       # field cover → probe class (3 classes, enough points each)
       Humedal: wetland
@@ -193,7 +221,8 @@ points:
     log_properties: [ksat_cm_h]
   glance:  # GLanCE training points (EXP006 extraction, Stanimirova et al. 2023), interpreted at 30 m
     path: data/processed/exp006/points_national.parquet
-    years: [2015, 2022]            # segment must overlap these years (2020 ± a few: stable cover)
+    years: [2015, 2022]            # points kept if their segment overlaps these years; the analysis then uses
+                                   # only segments that contain the imagery year (period rule)
 
 # ---- Deeper frozen analysis (`deep` step) ------------------------------------------------------------------------
 # Spatial validation only: 10 km blocks inside each site (patch level), whole catchments (soil points).
