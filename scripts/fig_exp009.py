@@ -36,6 +36,12 @@ def hex_rgba(h: str) -> tuple:
     return tuple(int(h[i : i + 2], 16) / 255 for i in (0, 2, 4)) + (1.0,)
 
 
+def paint(img, rows, cols, colours) -> None:
+    """img[rows, cols] = RGBA colours; skipped when the selection is empty (a class absent from a site)."""
+    if len(rows):
+        img[rows, cols] = np.asarray(list(colours), float).reshape(-1, 4)
+
+
 def shade(rgba: tuple, k: int, step: float = 0.18) -> tuple:
     """k-th shade of a colour: 0 = itself, then alternately lighter / darker (clusters of the same group)."""
     if k == 0:
@@ -218,9 +224,12 @@ def site_maps(cfg: dict, fdir: Path) -> None:
                 colours = cluster_colours(lab, cl_groups, pal)
                 img = np.zeros((gh, gw, 4))
                 img[:] = NODATA
-                img[cl.r.to_numpy()[here], cl.c.to_numpy()[here]] = [
-                    colours.get(int(v), hex_rgba(GREY)) for v in lab[here]
-                ]
+                paint(
+                    img,
+                    cl.r.to_numpy()[here],
+                    cl.c.to_numpy()[here],
+                    (colours.get(int(v), hex_rgba(GREY)) for v in lab[here]),
+                )
                 layers.append((f"{model} · {fc['k']} clusters", img, None))
         if sub480 is not None:
             here = sub480[sub480.site == sid]
@@ -234,9 +243,12 @@ def site_maps(cfg: dict, fdir: Path) -> None:
                     cls = col.split("|")[1]
                     v = here[col].to_numpy()
                     m = v >= 0
-                    img[here.r.to_numpy()[m], here.c.to_numpy()[m]] = [
-                        shade(hex_rgba(pal.get(cls, GREY)), int(x), 0.4) for x in v[m]
-                    ]
+                    paint(
+                        img,
+                        here.r.to_numpy()[m],
+                        here.c.to_numpy()[m],
+                        (shade(hex_rgba(pal.get(cls, GREY)), int(x), 0.4) for x in v[m]),
+                    )
                 layers.append((f"{model} · páramo / puna / wetland sub-classes", img, None))
                 break
         fig, axes, mode = panels(len(layers), gh, gw)
@@ -372,9 +384,12 @@ def fine_maps(cfg: dict, fdir: Path) -> None:
                 colours = cluster_colours(lv, atlas_groups, pal)
                 img = np.zeros((Hc, Wc, 4))
                 img[:] = NODATA
-                img[aidx.i.to_numpy()[sel], aidx.j.to_numpy()[sel]] = [
-                    colours.get(int(v), hex_rgba(GREY)) for v in lv[sel]
-                ]
+                paint(
+                    img,
+                    aidx.i.to_numpy()[sel],
+                    aidx.j.to_numpy()[sel],
+                    (colours.get(int(v), hex_rgba(GREY)) for v in lv[sel]),
+                )
                 layers.append((f"{model} · atlas, {fc['fine_level']} groups", img))
         if sub is not None:
             ss = sub[(sub.site == sid) & (sub.segment == k)]
@@ -394,7 +409,7 @@ def fine_maps(cfg: dict, fdir: Path) -> None:
                         cc[n] = shade(hex_rgba(pal.get(cls, GREY)), kk, 0.4)
                 img = np.zeros((Hc, Wc, 4))
                 img[:] = NODATA
-                img[ss.i.to_numpy(), ss.j.to_numpy()] = [cc.get(v, NODATA) for v in lab]
+                paint(img, ss.i.to_numpy(), ss.j.to_numpy(), (cc.get(v, NODATA) for v in lab))
                 layers.append((f"{model} · páramo / puna / wetland sub-classes ({len(names)})", img))
                 break
         fig, axes, mode = panels(len(layers), Hc, Wc)
