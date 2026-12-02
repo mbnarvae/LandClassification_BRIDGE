@@ -568,8 +568,9 @@ def main() -> None:
     ap.add_argument("--out", default=None)
     ap.add_argument("--sites", default=None, help="comma-separated site ids for the 480 m maps")
     ap.add_argument("--models", default=None, help="comma-separated encoders shown (default: figures.models)")
+    ap.add_argument("--config", default=None, help="experiment file (default: EXP009)")
     a = ap.parse_args()
-    cfg = E.load_cfg(a.inputs, a.out)
+    cfg = E.load_cfg(a.inputs, a.out, config=a.config)
     if a.models:
         cfg["figures"]["models"] = a.models.split(",")
     if a.sites:

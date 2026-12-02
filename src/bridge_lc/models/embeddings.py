@@ -54,6 +54,15 @@ EMBED_SPECS: dict[str, dict] = {
 THOR_MEAN = np.array([1766.20, 1959.23, 2139.48, 3209.93, 2215.50, 1757.72], "float32")
 THOR_STD = np.array([2645.20, 2529.49, 2591.80, 2232.74, 1716.06, 1562.23], "float32")
 EMBED_SPECS["thor_v1_base"]["norm"] = "thor"
+# TerraMind with Sentinel-1 (EXP009b): the HLS bands as its S2L2A modality plus Sentinel-1 RTC VV, VH (dB, the
+# last two input channels) as its S1RTC modality; per-patch tokens of the two modalities are averaged
+# (TerraTorch merge_method "mean"). Each modality uses TerraMind's own pretraining statistics.
+EMBED_SPECS["terramind_v1_base_s1"] = {
+    "backbone": "terramind_v1_base",
+    "kind": "terramind",
+    "layers": [5, 11],
+    "s1": ["VV", "VH"],
+}
 for _name, _spec in EMBED_SPECS.items():
     _spec.setdefault("norm", "terramind" if _spec["kind"] == "terramind" else "prithvi")
 
@@ -80,10 +89,14 @@ def norm_stats(name: str, bands: list[str] = HLS_BANDS) -> tuple[np.ndarray, np.
 
         key = "untok_sen2l2a@224"
         idx = [PRETRAINED_BANDS[key].index(b) for b in bands]
-        return (
-            np.array(v1_pretraining_mean[key], "float32")[idx],
-            np.array(v1_pretraining_std[key], "float32")[idx],
-        )
+        mean = np.array(v1_pretraining_mean[key], "float32")[idx]
+        std = np.array(v1_pretraining_std[key], "float32")[idx]
+        if EMBED_SPECS[name].get("s1"):  # Sentinel-1 RTC statistics are in dB
+            k1 = "untok_sen1rtc@224"
+            i1 = [PRETRAINED_BANDS[k1].index(b) for b in EMBED_SPECS[name]["s1"]]
+            mean = np.concatenate([mean, np.array(v1_pretraining_mean[k1], "float32")[i1]])
+            std = np.concatenate([std, np.array(v1_pretraining_std[k1], "float32")[i1]])
+        return mean, std
     idx = [HLS_BANDS.index(b) for b in bands]
     return np.array(PRITHVI_V2_MEAN, "float32")[idx], np.array(PRITHVI_V2_STD, "float32")[idx]
 
@@ -142,6 +155,12 @@ class PatchEmbedder:
             kw = {"num_frames": n_frames, "bands": list(bands), "coords_encoding": []}
         elif kind == "terramind":
             kw = {"modalities": ["S2L2A"], "bands": {"S2L2A": list(bands)}}
+            if self.spec.get("s1"):
+                kw = {
+                    "modalities": ["S2L2A", "S1RTC"],
+                    "bands": {"S2L2A": list(bands), "S1RTC": list(self.spec["s1"])},
+                    "merge_method": "mean",
+                }
         else:
             kw = {"model_bands": list(bands), "out_indices": self.layers, **self.spec.get("build", {})}
         self.model = BACKBONE_REGISTRY.build(bb, pretrained=pretrained, **kw).eval().to(device)
@@ -167,6 +186,9 @@ class PatchEmbedder:
                 picked = {ly: outs[ly] for ly in self.layers}
             else:  # single-image encoders: frames go through as extra batch items
                 xs = xb.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+                n1 = len(self.spec.get("s1", []))
+                if n1:  # last channels = Sentinel-1 → TerraMind's S1RTC modality
+                    xs = {"S2L2A": xs[:, :-n1], "S1RTC": xs[:, -n1:]}
                 outs = self.model(xs)
                 if kind == "terramind":
                     picked = {ly: outs[ly] for ly in self.layers}
@@ -197,7 +219,7 @@ class OlmoEarthEmbedder:
         from bridge_lc.models.olmoearth import build_backbone
 
         self.name, self.device, self.n_frames = name, device, n_frames
-        self.spec = {"model_id": "OlmoEarth-v1_2-Base", "patch_size": 8, "out_patch": 48} | spec
+        self.spec = {"model_id": "OlmoEarth-v1_2-Base", "patch_size": 8, "out_patch": 48, "s1": False} | spec
         self.layers = ["last"]
         self.model = (
             build_backbone(
@@ -206,6 +228,7 @@ class OlmoEarthEmbedder:
                 patch_size=self.spec["patch_size"],
                 dates=dates,
                 num_frames=n_frames,
+                s1=bool(self.spec["s1"]),
             )
             .eval()
             .to(device)
@@ -213,9 +236,15 @@ class OlmoEarthEmbedder:
         for p in self.model.parameters():
             p.requires_grad = False
 
+    def set_dates(self, dates) -> None:
+        """Timestamps (day, month 0–11, year) per frame, e.g. per site when seasons differ by place."""
+        import torch
+
+        self.model.dates = torch.tensor(dates, dtype=torch.long, device=self.model.dates.device)
+
     @staticmethod
     def standardise(x: np.ndarray, fill: float) -> np.ndarray:
-        """``(C, T, H, W)`` raw reflectance; ``fill`` pixels → median of valid pixels (band, frame)."""
+        """``(C, T, H, W)`` reflectance (+ S1 dB); ``fill`` → median of valid pixels (band, frame)."""
         x = x.astype("float32")
         for c in range(x.shape[0]):
             for t in range(x.shape[1]):

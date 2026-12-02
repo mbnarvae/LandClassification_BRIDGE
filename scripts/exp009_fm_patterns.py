@@ -15,6 +15,13 @@
 
 Config: experiments/exp009_fm_patterns_andes/experiment.yaml. sites / hls / s2 / refs / fine_refs run on the
 Mac (Earth Engine, national shapefiles); embed / dense on Colab (one Python environment per model family).
+
+EXP009b (--config experiments/exp009b_fm_radar_seasons/experiment.yaml): same sites and references
+(`inherit` copies them from EXP009), seasons per place from a rainfall climatology, Sentinel-1 radar added:
+    python scripts/exp009_fm_patterns.py inherit  --config <exp009b>   # grids, masks, references from EXP009
+    python scripts/exp009_fm_patterns.py climate  --config <exp009b>   # TerraClimate 1991–2020 rainfall
+    python scripts/exp009_fm_patterns.py seasons  --config <exp009b>   # driest / wettest windows per block
+    python scripts/exp009_fm_patterns.py s1       --config <exp009b>   # Sentinel-1 RTC VV, VH (dB), 10 m
 """
 
 from __future__ import annotations
@@ -47,10 +54,14 @@ def _load_script(name: str, file: str):
     return mod
 
 
-def load_cfg(inputs: str | None = None, out: str | None = None, year: int | None = None) -> dict:
+def load_cfg(
+    inputs: str | None = None, out: str | None = None, year: int | None = None, config: str | None = None
+) -> dict:
     """Experiment config; ``year`` = imagery period other than the base year (outputs get a ``_y<year>``
-    suffix, references stay those of the base year)."""
-    cfg = load_yaml(CFG_PATH)
+    suffix, references stay those of the base year); ``config`` = another experiment file (EXP009b)."""
+    path = Path(config) if config else CFG_PATH
+    cfg = load_yaml(path if path.is_absolute() else REPO_ROOT / path)
+    cfg.setdefault("seasons", {"mode": "fixed"})
     cfg["base_year"] = cfg["year"]
     if year:
         cfg["year"] = int(year)
@@ -98,8 +109,20 @@ def hls_path(cfg: dict, sid: str, year: int | None = None) -> Path:
     return site_in(cfg, sid) / f"hls_{year or cfg['year']}.tif"
 
 
-def olmo_dates(cfg: dict) -> list:
-    """OlmoEarth input dates (day, month 0–11) in the imagery year being processed."""
+def olmo_dates(cfg: dict, sid: str | None = None) -> list:
+    """OlmoEarth input dates (day, month 0–11, year) in the imagery year being processed. Climatology seasons:
+    middle of the site's most common driest / wettest window (one timestamp per site and season)."""
+    if sid is not None and cfg["seasons"]["mode"] == "climatology" and seasons_path(cfg, sid).exists():
+        from collections import Counter
+
+        from bridge_lc.data.seasons import window_mid
+
+        t = season_table(cfg, sid)
+        n = t["window_months"]
+        return [
+            window_mid(Counter(w[ss] for w in t["blocks"].values()).most_common(1)[0][0], n, cfg["year"])
+            for ss in cfg["hls"]["seasons"]
+        ]
     return [[d, m, cfg["year"]] for d, m, _ in cfg["olmoearth"]["dates"]]
 
 
@@ -226,6 +249,370 @@ def season_dates(cfg: dict, season: str) -> tuple[str, str]:
     return (f"{y - 1 if s > e else y}-{s}", f"{y}-{e}")
 
 
+def climate_path(cfg: dict) -> Path:
+    return cfg["inputs"] / "climate" / "ppt_monthly.tif"
+
+
+def seasons_path(cfg: dict, sid: str) -> Path:
+    return site_in(cfg, sid) / "seasons.json"
+
+
+_SEASON_TABLES: dict = {}
+
+
+def season_table(cfg: dict, sid: str) -> dict:
+    p = seasons_path(cfg, sid)
+    if p not in _SEASON_TABLES:
+        _SEASON_TABLES[p] = json.loads(p.read_text())
+    return _SEASON_TABLES[p]
+
+
+def block_dates(cfg: dict, g: dict, b) -> dict[str, tuple[str, str]]:
+    """{season: (start, end)} for one imagery block. Fixed mode: config dates (EXP009). Climatology mode: the
+    windows of the HLS block (30 m grid, ``block_px``) holding this block's centre, so HLS, Sentinel-2 and
+    Sentinel-1 blocks at the same place get the same months."""
+    seasons = list(cfg["hls"]["seasons"])
+    if cfg["seasons"]["mode"] != "climatology":
+        return {ss: season_dates(cfg, ss) for ss in seasons}
+    from bridge_lc.data.seasons import window_dates
+
+    t = season_table(cfg, g["id"])
+    size = t["block_px"] * cfg["hls"]["resolution_m"]
+    cx = b.affine.c + b.shape[1] * b.affine.a / 2
+    cy = b.affine.f + b.shape[0] * b.affine.e / 2
+    r, c = int((g["y1"] - cy) // size), int((cx - g["x0"]) // size)
+    w = t["blocks"].get(f"{r}_{c}")
+    if w is None:  # centre outside the table (edge rounding): nearest block
+        k = min(t["blocks"], key=lambda q: (int(q.split("_")[0]) - r) ** 2 + (int(q.split("_")[1]) - c) ** 2)
+        w = t["blocks"][k]
+    return {ss: window_dates(w[ss], t["window_months"], cfg["year"]) for ss in seasons}
+
+
+def in_window(items: list, start: str, end: str) -> list:
+    """Items acquired between ``start`` and ``end`` (ISO dates, inclusive)."""
+    s, e = np.datetime64(start), np.datetime64(end) + np.timedelta64(1, "D")
+    out = []
+    for it in items:
+        dt = it.datetime or it.properties.get("start_datetime")
+        t = np.datetime64(str(dt)[:19])
+        if s <= t < e:
+            out.append(it)
+    return out
+
+
+def site_bounds(cfg: dict, only=None, margin: float = 0.5) -> tuple[float, float, float, float]:
+    """(west, south, east, north) of all selected sites, degrees, with a margin."""
+    ws, ss, es, ns = [], [], [], []
+    for site in selected(cfg, only):
+        if "bbox" in site:
+            w, s, e, n = site["bbox"]
+        else:
+            h = cfg["transect_height_px"] * cfg["hls"]["resolution_m"] / 111_000 / 2
+            w, e = site["lon"]
+            s, n = site["lat"] - h, site["lat"] + h
+        ws.append(w)
+        ss.append(s)
+        es.append(e)
+        ns.append(n)
+    return min(ws) - margin, min(ss) - margin, max(es) + margin, max(ns) + margin
+
+
+def step_climate(cfg: dict, only=None) -> None:
+    """Monthly rainfall climatology (TerraClimate, mean of the configured years) over all sites → GeoTIFF.
+    THREDDS NetCDF subset service, one file per year (the server's 1991–2020 climatology file returned fill
+    values for 11 of 12 months on 2026-12-02, so the yearly files are averaged here)."""
+    import tempfile
+    import urllib.request
+
+    import rasterio
+    import xarray as xr
+    from rasterio.transform import from_origin
+
+    sc = cfg["seasons"]
+    out = climate_path(cfg)
+    if out.exists():
+        print(f"{out} exists, skipping")
+        return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    w, s, e, n = site_bounds(cfg)
+    y0, y1 = sc["climatology_years"]
+    acc, lat, lon, k = None, None, None, 0
+    for y in range(y0, y1 + 1):
+        url = (
+            sc["source_url"].format(year=y)
+            + f"?var=ppt&north={n:.3f}&south={s:.3f}&west={w:.3f}&east={e:.3f}"
+            "&horizStride=1&temporal=all&accept=netcdf"
+        )
+        for a in range(4):
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".nc") as tf:
+                    tf.write(urllib.request.urlopen(url, timeout=300).read())
+                    tf.flush()
+                    with xr.open_dataset(tf.name) as ds:
+                        p = ds["ppt"].values.astype("float64")  # (12, lat, lon), mm / month
+                        lat, lon = ds["lat"].values, ds["lon"].values
+                break
+            except Exception as ex:  # noqa: BLE001 - THREDDS times out now and then
+                if a == 3:
+                    raise
+                print(f"    {y}: retry {a + 1} ({str(ex)[:80]})", flush=True)
+                time.sleep(20 * (a + 1))
+        if p.shape[0] != 12:
+            sys.exit(f"TerraClimate {y}: {p.shape[0]} months, expected 12")
+        acc = p if acc is None else acc + p
+        k += 1
+        print(f"    TerraClimate {y}: {p.shape[1]} × {p.shape[2]} cells", flush=True)
+    m = (acc / k).astype("float32")
+    if lat[0] < lat[-1]:  # rows north → south
+        m, lat = m[:, ::-1], lat[::-1]
+    res = float(abs(lon[1] - lon[0]))
+    tr = from_origin(float(lon[0]) - res / 2, float(lat[0]) + res / 2, res, res)
+    prof = dict(
+        driver="GTiff",
+        height=m.shape[1],
+        width=m.shape[2],
+        count=12,
+        dtype="float32",
+        crs="EPSG:4326",
+        transform=tr,
+        nodata=np.nan,
+        compress="deflate",
+    )
+    with rasterio.open(out, "w", **prof) as dst:
+        dst.write(np.where(np.isfinite(m), m, np.nan))
+        dst.descriptions = tuple(f"ppt_{mm:02d}" for mm in range(1, 13))
+        dst.update_tags(source=sc["source_url"], years=f"{y0}-{y1}", units="mm/month")
+    print(f"→ {out} (mean of {k} years)")
+
+
+def station_monthly(path: Path, min_complete: float) -> np.ndarray | None:
+    """Monthly precipitation file (Organized_Database layout: datetime, n_expected, precipitation,
+    precipitation_n_obs) → (12, 2): mean and number of years per calendar month, counting only months at
+    least ``min_complete`` complete."""
+    import pandas as pd
+
+    t = pd.read_csv(path)
+    if "precipitation" not in t or "precipitation_n_obs" not in t:
+        return None
+    ok = t.precipitation.notna() & (t.precipitation_n_obs >= min_complete * t.n_expected)
+    t = t[ok]
+    if t.empty:
+        return None
+    m = pd.to_datetime(t.datetime).dt.month - 1
+    return t.groupby(m).precipitation.agg(["mean", "count"]).reindex(range(12)).to_numpy()
+
+
+def site_gauges(cfg: dict, g: dict, size: float) -> list[dict]:
+    """Rain gauges inside a site grid with a usable monthly climatology, each with its HLS block key
+    (``size`` m blocks). Sources and rules: ``seasons.stations`` (local Organized_Database)."""
+    import pandas as pd
+    from pyproj import Transformer
+
+    sc = cfg["seasons"]["stations"]
+    root = Path(cfg["data_root"]).expanduser()
+    if "_gauge_files" not in cfg:
+        coords = pd.read_csv(root / sc["coordinates"], dtype={"site_id": str})
+        coords = coords[coords.lon_wgs84.notna()].drop_duplicates("site_id").set_index("site_id")
+        files = {}
+        for country in sc["countries"]:
+            for d in sorted((root / country / "Insitu_Observations" / "monthly").glob("*")):
+                sid = d.name.removesuffix("_precipitation")
+                rank = {k: i for i, k in enumerate(sc["prefer"])}
+                cands = sorted(
+                    d.glob("*.csv"), key=lambda q: min([v for k, v in rank.items() if k in q.name] or [9])
+                )
+                if cands and sid in coords.index:
+                    files[sid] = (country, cands)
+        cfg["_gauge_files"], cfg["_gauge_coords"] = files, coords
+    files, coords = cfg["_gauge_files"], cfg["_gauge_coords"]
+    to_utm = Transformer.from_crs("EPSG:4326", g["crs"], always_xy=True)
+    H, W = g["H"] * g["res"], g["W"] * g["res"]
+    out = []
+    for sid, (country, cands) in files.items():
+        lon, lat = coords.at[sid, "lon_wgs84"], coords.at[sid, "lat_wgs84"]
+        x, y = to_utm.transform(lon, lat)
+        if not (g["x0"] <= x < g["x0"] + W and g["y1"] - H < y <= g["y1"]):
+            continue
+        for p in cands:
+            mc = station_monthly(p, sc["min_complete"])
+            if mc is not None and (mc[:, 1] >= sc["min_years_per_month"]).all():
+                break
+        else:
+            continue
+        out.append(
+            {
+                "station": sid,
+                "country": country,
+                "file": p.name,
+                "lon": lon,
+                "lat": lat,
+                "elev_m": coords.at[sid, "altitude_m"],
+                "block": f"{int((g['y1'] - y) // size)}_{int((x - g['x0']) // size)}",
+                "years_min": int(mc[:, 1].min()),
+                "monthly": mc[:, 0],
+            }
+        )
+    return out
+
+
+def step_seasons(cfg: dict, only=None) -> None:
+    """Driest / wettest ``window_months`` window per HLS imagery block of every site → <site>/seasons.json,
+    seasons_blocks.csv. TerraClimate (≈ 4 km) averaged over the block; where rain gauges with a usable
+    climatology lie inside the block (``seasons.stations``, local data) their mean normalised monthly profile
+    decides instead: on 2026-12-02 TerraClimate missed the Amazon-side regime east of Antisana (gauges M5021–
+    M5025: wettest May–Aug, driest Sep–Dec; TerraClimate Feb–May / Jun–Sep there)."""
+    import pandas as pd
+    import rasterio
+    from odc.geo.geobox import GeoboxTiles
+    from rasterio.windows import from_bounds
+
+    from bridge_lc.data.seasons import season_windows, window_label
+
+    sc = cfg["seasons"]
+    n, bp = sc["window_months"], cfg["imagery"]["block_px"]
+    use_gauges = sc.get("stations", {}).get("override", False)
+    rows = []
+    with rasterio.open(climate_path(cfg)) as f:
+        ppt = f.read().astype("float64")
+        for site in selected(cfg, only):
+            g = load_grid(cfg, site["id"])
+            tiles = GeoboxTiles(grid_box(cfg, g, cfg["hls"]["resolution_m"]), (bp, bp))
+            gauges = site_gauges(cfg, g, bp * cfg["hls"]["resolution_m"]) if use_gauges else []
+            table, table_tc, source = {}, {}, {}
+            for ix in np.ndindex(*tiles.shape):
+                bb = tiles[ix].extent.to_crs("EPSG:4326").boundingbox
+                win = from_bounds(bb.left, bb.bottom, bb.right, bb.top, f.transform)
+                r0, c0 = max(int(np.floor(win.row_off)), 0), max(int(np.floor(win.col_off)), 0)
+                r1 = max(r0 + 1, int(np.ceil(win.row_off + win.height)))
+                c1 = max(c0 + 1, int(np.ceil(win.col_off + win.width)))
+                with np.errstate(all="ignore"):
+                    m = np.nanmean(ppt[:, r0:r1, c0:c1], axis=(1, 2))
+                if not np.isfinite(m).all():
+                    continue
+                key = f"{ix[0]}_{ix[1]}"
+                table_tc[key] = season_windows(m, n)
+                gb = [q["monthly"] / q["monthly"].sum() for q in gauges if q["block"] == key]
+                if len(gb) >= sc.get("stations", {}).get("min_gauges", 1):
+                    table[key], source[key] = season_windows(np.mean(gb, axis=0), n), f"gauges ({len(gb)})"
+                else:
+                    table[key], source[key] = table_tc[key], "terraclimate"
+                rows.append(
+                    {
+                        "site": site["id"],
+                        "block": key,
+                        "lon": (bb.left + bb.right) / 2,
+                        "lat": (bb.bottom + bb.top) / 2,
+                        "annual_mm_terraclimate": float(m.sum()),
+                        **{f"ppt_{mm + 1:02d}": round(float(m[mm]), 1) for mm in range(12)},
+                        "terraclimate_dry": window_label(table_tc[key]["dry"], n),
+                        "terraclimate_wet": window_label(table_tc[key]["wet"], n),
+                        "dry": window_label(table[key]["dry"], n),
+                        "wet": window_label(table[key]["wet"], n),
+                        "source": source[key],
+                    }
+                )
+            if not table:
+                sys.exit(f"[{site['id']}] no climatology cells under the site")
+            seasons_path(cfg, site["id"]).write_text(
+                json.dumps(
+                    {
+                        "window_months": n,
+                        "block_px": bp,
+                        "blocks": table,
+                        "blocks_terraclimate": table_tc,
+                        "source": source,
+                    },
+                    indent=1,
+                )
+            )
+            _SEASON_TABLES.pop(seasons_path(cfg, site["id"]), None)
+            t = pd.DataFrame([r for r in rows if r["site"] == site["id"]])
+            combos = (t.dry + " / " + t.wet).value_counts().to_dict()
+            ng = int((t.source != "terraclimate").sum())
+            print(f"[{site['id']}] {len(table)} blocks ({ng} set by gauges), dry / wet: {combos}", flush=True)
+    pd.DataFrame(rows).to_csv(cfg["out"] / "seasons_blocks.csv", index=False)
+
+
+def step_season_check(cfg: dict, only=None) -> None:
+    """Rain gauges vs TerraClimate windows: every gauge inside a site gets its own driest / wettest windows,
+    compared with TerraClimate's for its block. → season_check.csv and a summary per site. (Blocks with gauges
+    take the gauges' windows in `seasons`; this shows how far TerraClimate alone is off.)"""
+    import pandas as pd
+
+    from bridge_lc.data.seasons import season_windows, window_label
+
+    n = cfg["seasons"]["window_months"]
+    rows = []
+    for site in selected(cfg, only):
+        g = load_grid(cfg, site["id"])
+        t = season_table(cfg, site["id"])
+        tc = t.get("blocks_terraclimate", t["blocks"])
+        for q in site_gauges(cfg, g, t["block_px"] * cfg["hls"]["resolution_m"]):
+            if q["block"] not in tc:
+                continue
+            w, b = season_windows(q["monthly"], n), tc[q["block"]]
+            off = {ss: int(min((w[ss] - b[ss]) % 12, (b[ss] - w[ss]) % 12)) for ss in ("dry", "wet")}
+            rows.append(
+                {
+                    "site": site["id"],
+                    **{k: v for k, v in q.items() if k != "monthly"},
+                    "annual_mm": round(float(q["monthly"].sum())),
+                    "station_dry": window_label(w["dry"], n),
+                    "station_wet": window_label(w["wet"], n),
+                    "terraclimate_dry": window_label(b["dry"], n),
+                    "terraclimate_wet": window_label(b["wet"], n),
+                    "dry_offset_months": off["dry"],
+                    "wet_offset_months": off["wet"],
+                }
+            )
+    r = pd.DataFrame(rows)
+    r.to_csv(cfg["out"] / "season_check.csv", index=False)
+    if r.empty:
+        print("no station with enough monthly precipitation inside the sites")
+        return
+    for ss in ("dry", "wet"):
+        r[f"{ss}_within1"] = r[f"{ss}_offset_months"] <= 1
+    s = r.groupby("site").agg(
+        stations=("station", "size"),
+        dry_same=("dry_offset_months", lambda v: (v == 0).mean()),
+        dry_within1=("dry_within1", "mean"),
+        wet_same=("wet_offset_months", lambda v: (v == 0).mean()),
+        wet_within1=("wet_within1", "mean"),
+    )
+    print("Gauges vs TerraClimate windows (share of gauges: same start month / within one month)")
+    print(s.round(2).to_string())
+    print(
+        f"all: {len(r)} gauges; ≤ 1 month off: dry {r.dry_within1.mean():.2f}, wet {r.wet_within1.mean():.2f}"
+    )
+
+
+def step_inherit(cfg: dict, only=None) -> None:
+    """Copy grids, masks and reference tables of the parent experiment (same sites and references)."""
+    import shutil
+
+    src = REPO_ROOT / cfg["inherit_from"]
+    files = ["patches.parquet", "sites.csv", "points.parquet", "fine/cells.parquet"]
+    for site in selected(cfg, only):
+        files += [
+            f"{site['id']}/{n}"
+            for n in (
+                "grid.json",
+                "zone.npy",
+                "high.npy",
+                "patches_site.parquet",
+                f"worldcover_{cfg['year']}.tif",
+            )
+        ]
+    for rel in files:
+        a, b = src / rel, cfg["out"] / rel
+        if not a.exists():
+            print(f"  {rel}: not in {src}, skipped", flush=True)
+            continue
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(a, b)
+    print(f"→ references and grids copied from {src} to {cfg['out']}")
+
+
 def selected(cfg: dict, only: list[str] | None) -> list[dict]:
     return [s for s in cfg["sites"] if not only or s["id"] in only]
 
@@ -348,6 +735,12 @@ def search_items(cfg: dict, source: str, bbox, start: str, end: str) -> list:
                 if it.properties.get("eo:cloud_cover", 0) <= cfg["hls"]["max_scene_cloud_pct"]
             ]
         c = Client.open(PLANETARY_COMPUTER)
+        if source == "s1":  # radar: no cloud filter
+            return list(
+                c.search(
+                    collections=[cfg["s1"]["stac_collection"]], bbox=bbox, datetime=f"{start}/{end}"
+                ).items()
+            )
         q = {"eo:cloud_cover": {"lte": cfg["s2"]["max_scene_cloud_pct"]}}
         return list(
             c.search(
@@ -434,6 +827,48 @@ def load_s2_block(cfg: dict, items: list, box):
     return a
 
 
+def load_s1_block(cfg: dict, items: list, box):
+    """(T, 2, h, w) float32 Sentinel-1 RTC backscatter (γ⁰, linear power), NaN where missing (layover, shadow,
+    no data). Scenes spread evenly over the window when there are more than ``max_scenes_per_block``."""
+    import planetary_computer
+    from odc.stac import load
+
+    s = cfg["s1"]
+    items = sorted(items, key=lambda it: str(it.datetime))
+    k = s["max_scenes_per_block"]
+    if len(items) > k:
+        items = [items[i] for i in np.unique(np.linspace(0, len(items) - 1, k).round().astype(int))]
+    if not items:
+        return None
+    # A failed read is silent with fail_on_error=False and leaves a whole band of a scene empty (seen on the
+    # 2026-12-02 smoke test: all VH empty in one window, fine on the rerun). So strict reads with retries, and
+    # only as a last resort a lenient read that drops scenes with an empty band.
+    for attempt in range(4):
+        strict = attempt < 3
+        try:
+            ds = load(
+                items,
+                bands=s["bands"],
+                geobox=box,
+                groupby="solar_day",
+                pool=16,
+                fail_on_error=strict,
+                patch_url=planetary_computer.sign,
+                resampling="bilinear",
+            )
+            break
+        except Exception as e:  # noqa: BLE001 - transient HTTP / token errors on Planetary Computer
+            print(f"    s1 read retry {attempt + 1}: {str(e)[:100]}", flush=True)
+            time.sleep(10 * (attempt + 1))
+    a = np.stack([ds[b].values for b in s["bands"]], 1).astype("float32")
+    a[~(a > 0)] = np.nan
+    has = np.isfinite(a).any(axis=(2, 3))  # (T, bands)
+    keep = has.all(1) | ~has.any(1)  # drop scenes where one band read and the other did not
+    if not keep.all():
+        print(f"    s1: {int((~keep).sum())} scene(s) with an empty band dropped", flush=True)
+    return a[keep]
+
+
 def image_complete(path: Path) -> bool:
     """A composite is complete when the assembled file exists and no block folder / legacy .done remains."""
     return path.exists() and not blocks_dir(path).exists() and not path.with_suffix(".done").exists()
@@ -457,7 +892,7 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
     import rasterio
     from odc.geo.geobox import GeoboxTiles
 
-    sc = cfg["hls"] if source == "hls" else cfg["s2"]
+    sc = cfg[source]
     seasons = list(cfg["hls"]["seasons"])
     names = [f"{ss}_{b}" for ss in seasons for b in sc["bands"]]
     fill = cfg["imagery"]["fill"]
@@ -473,15 +908,30 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
     keys = [f"{ix[0]}_{ix[1]}" for ix in np.ndindex(*tiles.shape)]
     have = {q.stem for q in bdir.iterdir() if q.suffix in (".npy", ".skip")}
     todo = [ix for ix, k in zip(np.ndindex(*tiles.shape), keys, strict=True) if k not in have]
+    # season windows per block (fixed: same everywhere; climatology: per place), recorded next to the image
+    windows = {
+        k: block_dates(cfg, g, tiles[ix]) for ix, k in zip(np.ndindex(*tiles.shape), keys, strict=True)
+    }
+    with open(path.with_name(path.stem + "_seasons.csv"), "w") as fh:
+        fh.write("block,season,start,end\n")
+        for k, w in windows.items():
+            fh.writelines(f"{k},{ss},{a},{b}\n" for ss, (a, b) in w.items())
     if todo:
         ll = box.extent.to_crs("EPSG:4326").boundingbox
-        items = {
-            ss: search_items(cfg, source, (ll.left, ll.bottom, ll.right, ll.top), *season_dates(cfg, ss))
+        span = {
+            ss: (min(w[ss][0] for w in windows.values()), max(w[ss][1] for w in windows.values()))
             for ss in seasons
         }
-        print(f"    {path.name}: " + ", ".join(f"{k} {len(v)} items" for k, v in items.items()), flush=True)
+        items = {
+            ss: search_items(cfg, source, (ll.left, ll.bottom, ll.right, ll.top), *span[ss]) for ss in seasons
+        }
+        print(
+            f"    {path.name}: "
+            + ", ".join(f"{k} {span[k][0]}…{span[k][1]} {len(v)} items" for k, v in items.items()),
+            flush=True,
+        )
         print(f"    {len(todo)} of {len(keys)} blocks to do", flush=True)
-    loader = load_hls_block if source == "hls" else load_s2_block
+    loader = {"hls": load_hls_block, "s2": load_s2_block, "s1": load_s1_block}[source]
     t0 = time.time()
     for n, ix in enumerate(todo, 1):
         b = tiles[ix]
@@ -489,12 +939,14 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
         if keep_block is None or keep_block(b):
             frames = []
             for ss in seasons:
-                a = loader(cfg, block_items(items[ss], b), b)
+                a = loader(cfg, in_window(block_items(items[ss], b), *windows[key][ss]), b)
                 if a is None:
                     frames.append(np.full((len(sc["bands"]), *b.shape), fill, "int16"))
                     continue
                 with np.errstate(all="ignore"):
                     m = np.nanmedian(a, axis=0)
+                    if source == "s1":  # median of linear power → dB × 100 (int16 keeps 0.01 dB)
+                        m = 10 * np.log10(m) * 100
                 frames.append(
                     np.where(np.isfinite(m), np.clip(np.round(m), -32000, 32000), fill).astype("int16")
                 )
@@ -562,7 +1014,7 @@ def verify_image(path: Path) -> bool:
 def step_verify(cfg: dict, only=None) -> None:
     """Check every HLS / Sentinel-2 composite; delete corrupt or partial ones so hls / s2 rebuild them."""
     for site in selected(cfg, only):
-        for src in ("hls", "s2"):
+        for src in ("hls", "s2", "s1"):
             path = site_out(cfg, site["id"]) / f"{src}_{cfg['year']}.tif"
             if not path.exists():
                 continue
@@ -606,17 +1058,30 @@ def step_hls(cfg: dict, only=None) -> None:
 
 
 def step_s2(cfg: dict, only=None) -> None:
-    keep = None if cfg["s2"]["sites"] == "all" else set(cfg["s2"]["sites"])
+    _step_10m(cfg, "s2", only)
+
+
+def step_s1(cfg: dict, only=None) -> None:
+    if "s1" not in cfg:
+        sys.exit("no `s1` section in this config (EXP009b adds Sentinel-1)")
+    _step_10m(cfg, "s1", only)
+
+
+def _step_10m(cfg: dict, source: str, only=None) -> None:
+    """Sentinel-2 or Sentinel-1 seasonal medians at 10 m on the site grid (zone blocks only)."""
+    sc = cfg[source]
+    keep = None if sc["sites"] == "all" else set(sc["sites"])
+    label = {"s2": "Sentinel-2", "s1": "Sentinel-1"}[source]
     for site in selected(cfg, only):
         if keep is not None and site["id"] not in keep:
             continue
         g = load_grid(cfg, site["id"])
-        path = site_out(cfg, site["id"]) / f"s2_{cfg['year']}.tif"
+        path = site_out(cfg, site["id"]) / f"{source}_{cfg['year']}.tif"
         if image_complete(path):
             print(f"[{site['id']}] {path.name} complete, skipping")
             continue
-        print(f"[{site['id']}] Sentinel-2 {cfg['year']}", flush=True)
-        composite(cfg, "s2", g, grid_box(cfg, g, cfg["s2"]["resolution_m"]), path, block_test(cfg, g, "zone"))
+        print(f"[{site['id']}] {label} {cfg['year']}", flush=True)
+        composite(cfg, source, g, grid_box(cfg, g, sc["resolution_m"]), path, block_test(cfg, g, "zone"))
 
 
 # --------------------------------------------------------------------------- references
@@ -911,7 +1376,7 @@ def step_pack(cfg: dict, only=None) -> None:
     """Mac-side inputs for Colab (grids, masks, reference tables; imagery is built there) → zip."""
     import zipfile
 
-    out = REPO_ROOT / "data/colab/exp009_inputs.zip"
+    out = REPO_ROOT / f"data/colab/{cfg.get('pack_name', 'exp009')}_inputs.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     files = [
         cfg["out"] / "patches.parquet",
@@ -919,9 +1384,13 @@ def step_pack(cfg: dict, only=None) -> None:
         cfg["out"] / "fine" / "cells.parquet",
         cfg["out"] / "points.parquet",
     ]
+    if cfg["seasons"]["mode"] == "climatology":
+        files.append(cfg["out"] / "seasons_blocks.csv")
     for site in selected(cfg, only):
         d = cfg["out"] / site["id"]
         files += [d / "grid.json", d / "zone.npy", d / "high.npy"]
+        if cfg["seasons"]["mode"] == "climatology":
+            files.append(d / "seasons.json")
     missing = [str(f) for f in files if not f.exists()]
     if missing:
         sys.exit(f"missing inputs: {missing}")
@@ -981,16 +1450,38 @@ def is_current(path: Path, margin: int) -> bool:
 
 
 def build_embedder(cfg: dict, name: str, dev: str):
-    from bridge_lc.models.embeddings import OlmoEarthEmbedder, PatchEmbedder
+    """(embedder, input): "hls", "s2", "hls+s1" or "s2+s1" (Sentinel-1 stacked as extra channels)."""
+    from bridge_lc.models.embeddings import EMBED_SPECS, OlmoEarthEmbedder, PatchEmbedder
 
     if name in cfg["olmoearth"]:
-        o = cfg["olmoearth"]
-        return OlmoEarthEmbedder(
-            name, n_frames=len(cfg["hls"]["seasons"]), dates=olmo_dates(cfg), device=dev, **o[name]
-        ), "s2"
-    return PatchEmbedder(
-        name, n_frames=len(cfg["hls"]["seasons"]), bands=cfg["hls"]["bands"], device=dev
-    ), "hls"
+        o = cfg["olmoearth"][name]
+        m = OlmoEarthEmbedder(
+            name, n_frames=len(cfg["hls"]["seasons"]), dates=olmo_dates(cfg), device=dev, **o
+        )
+        return m, "s2+s1" if o.get("s1") else "s2"
+    m = PatchEmbedder(name, n_frames=len(cfg["hls"]["seasons"]), bands=cfg["hls"]["bands"], device=dev)
+    return m, "hls+s1" if EMBED_SPECS[name].get("s1") else "hls"
+
+
+def read_s1(cfg: dict, path: Path, factor: int, T: int) -> np.ndarray:
+    """Sentinel-1 composite (int16 dB × 100, 10 m) → (2, T, H, W) float32 dB on a grid ``factor`` × coarser
+    (3 for the 30 m HLS grid: 3 × 3 means of linear power, back to dB); missing → the image fill value."""
+    import rasterio
+
+    fill = cfg["imagery"]["fill"]
+    with rasterio.open(path) as f:
+        a = f.read().astype("float32")
+    a[a == fill] = np.nan
+    a /= 100.0
+    if factor > 1:
+        C, H, W = a.shape
+        lin = 10 ** (a / 10)
+        with np.errstate(all="ignore"):
+            lin = np.nanmean(lin.reshape(C, H // factor, factor, W // factor, factor), axis=(2, 4))
+            a = 10 * np.log10(lin)
+    a = np.where(np.isfinite(a), a, fill).astype("float32")
+    C, H, W = a.shape
+    return a.reshape(T, C // T, H, W).transpose(1, 0, 2, 3)
 
 
 def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=None) -> None:
@@ -1023,7 +1514,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
             P = cfg["patch_px"]
             gh, gw = g["H"] // P, g["W"] // P
             fill = cfg["imagery"]["fill"]
-            if src == "hls":  # whole site
+            if src.startswith("hls"):  # whole site
                 tile, patch = em["tile"], P
                 pieces = [(hls_path(cfg, site["id"]), 0, 0)]
             else:  # Sentinel-2 at 10 m
@@ -1031,9 +1522,14 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 patch = P * cfg["hls"]["resolution_m"] // cfg["s2"]["resolution_m"]
                 pieces = [(site_in(cfg, site["id"]) / f"s2_{cfg['year']}.tif", 0, 0)]
             pieces = [pc for pc in pieces if pc[0].exists()]
+            s1p = site_in(cfg, site["id"]) / f"s1_{cfg['year']}.tif"
+            if src.endswith("+s1") and not s1p.exists():
+                pieces = []
             if not pieces:
                 print(f"[{name}] {site['id']}: no {src} image, skipping", flush=True)
                 continue
+            if hasattr(model, "set_dates"):  # date-aware encoder: this site's season windows
+                model.set_dates(olmo_dates(cfg, site["id"]))
             feats, vfrac, n = {}, np.zeros((gh, gw), "float32"), 0
             for ipath, r0, c0 in pieces:
                 with rasterio.open(ipath) as f:
@@ -1041,7 +1537,17 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 C = x.shape[0] // T
                 H, W = x.shape[1:]
                 x = x.reshape(T, C, H, W).transpose(1, 0, 2, 3)  # (C, T, H, W)
-                valid = (x != fill).all(axis=(0, 1))
+                valid = (x != fill).all(axis=(0, 1))  # optical only: radar gaps (layover, shadow) are filled
+                if src.endswith("+s1"):
+                    factor = (
+                        cfg["hls"]["resolution_m"] // cfg["s1"]["resolution_m"]
+                        if src.startswith("hls")
+                        else 1
+                    )
+                    xs = read_s1(cfg, s1p, factor, T)
+                    if xs.shape[2:] != (H, W):
+                        sys.exit(f"{s1p.name}: grid {xs.shape[2:]} does not match {ipath.name} {(H, W)}")
+                    x = np.concatenate([x.astype("float32"), xs])
                 x = model.standardise(x, fill)
                 fts, vf, nt = embed_raster(model, x, valid, tile, bs, patch, amp=amp, margin=mg)
                 del x
@@ -1124,7 +1630,32 @@ def feature_table(cfg: dict, d, year=None) -> dict[str, tuple[np.ndarray, np.nda
     for sid, idx in d.groupby("site").indices.items():
         X[idx] = spectral_features(cfg, sid, d.r.to_numpy()[idx], d.c.to_numpy()[idx], year)
     out["spectral"] = (np.nan_to_num(X), np.isfinite(X).all(1))
+    if "s1" in cfg:  # radar baseline: patch means of VV, VH (dB) per season, where Sentinel-1 exists
+        R = np.full((len(d), 2 * len(cfg["hls"]["seasons"])), np.nan, "float32")
+        for sid, idx in d.groupby("site").indices.items():
+            p = site_in(cfg, sid) / f"s1_{year or cfg['year']}.tif"
+            if p.exists():
+                R[idx] = radar_features(cfg, p, d.r.to_numpy()[idx], d.c.to_numpy()[idx])
+        if np.isfinite(R).any():
+            out["radar"] = (np.nan_to_num(R), np.isfinite(R).all(1))
     return out
+
+
+def radar_features(cfg: dict, path: Path, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """Patch means of the Sentinel-1 composite (linear power, back to dB) at 480 m patches → (n, 2·T)."""
+    import rasterio
+
+    fill = cfg["imagery"]["fill"]
+    P = cfg["patch_px"] * cfg["hls"]["resolution_m"] // cfg["s1"]["resolution_m"]
+    with rasterio.open(path) as f:
+        a = f.read().astype("float32")
+    a[a == fill] = np.nan
+    lin = 10 ** (a / 1000)  # dB × 100 → linear power
+    C, H, W = lin.shape
+    gh, gw = H // P, W // P
+    with np.errstate(all="ignore"):
+        m = 10 * np.log10(np.nanmean(lin[:, : gh * P, : gw * P].reshape(C, gh, P, gw, P), axis=(2, 4)))
+    return m[:, rows, cols].T
 
 
 def lean_scores(clusters, off, reb, dtype, agree_min: int, class_min: int):
@@ -1788,9 +2319,15 @@ def with_baselines(cfg: dict, d, feats: dict) -> dict:
     out = last_layers(feats)
     for name, spec in cfg["deep"]["baselines"].items():
         cols, ok = [], np.ones(len(d), bool)
-        for s in [spec] if isinstance(spec, str) else spec:
-            if s == "spectral":
-                X, v = feats["spectral"]
+        parts = [spec] if isinstance(spec, str) else spec
+        if any(s in ("spectral", "radar") and s not in feats for s in parts):
+            print(
+                f"  baseline {name}: {[s for s in parts if s not in feats and s not in d]} missing, skipped"
+            )
+            continue
+        for s in parts:
+            if s in ("spectral", "radar"):
+                X, v = feats[s]
                 cols.append(X)
                 ok &= v
             else:
@@ -2220,8 +2757,13 @@ def main() -> None:
         "step",
         choices=[
             "sites",
+            "inherit",
+            "climate",
+            "seasons",
+            "season_check",
             "hls",
             "s2",
+            "s1",
             "verify",
             "points",
             "refs",
@@ -2242,12 +2784,15 @@ def main() -> None:
     ap.add_argument("--year", type=int, default=None, help="imagery period other than config `year`")
     ap.add_argument("--amp", action="store_true", default=None)
     ap.add_argument("--device", default=None, help="cuda | mps | cpu (default: best available)")
+    ap.add_argument(
+        "--config", default=None, help="experiment file (default: EXP009; EXP009b for radar + seasons)"
+    )
     a = ap.parse_args()
     if a.device:
         import os
 
         os.environ["EXP009_DEVICE"] = a.device
-    cfg = load_cfg(a.inputs, a.out, a.year)
+    cfg = load_cfg(a.inputs, a.out, a.year, a.config)
     only = a.sites.split(",") if a.sites else None
     if a.step == "embed":
         step_embed(cfg, model_groups(cfg, a.models), only, a.batch_size, a.amp)

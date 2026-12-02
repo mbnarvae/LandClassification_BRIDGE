@@ -32,8 +32,13 @@ def build_backbone(
     patch_size: int = 8,
     dates: list[list[int]] | None = None,
     num_frames: int = 2,
+    s1: bool = False,
 ):
-    """Return an ``nn.Module`` with ``out_channels`` and ``forward(x) -> list of 4 feature maps``."""
+    """Return an ``nn.Module`` with ``out_channels`` and ``forward(x) -> list of 4 feature maps``.
+
+    ``s1=True`` (EXP009b): input has 14 channels, the 12 Sentinel-2 bands then Sentinel-1 VV, VH backscatter
+    in dB (OlmoEarth's ``sentinel1`` modality, pretrained with it; package statistics). The output
+    averages the Sentinel-2 band-set tokens and the Sentinel-1 tokens, modality by modality."""
     import numpy as np
     import torch
     from olmoearth_pretrain.data.constants import Modality
@@ -59,6 +64,13 @@ def build_backbone(
             one = norm.normalize(Modality.SENTINEL2_L2A, np.ones((1, 1, 1, 1, n_bands), dtype=np.float32))
             self.register_buffer("offset", torch.from_numpy(zero.astype(np.float32)))
             self.register_buffer("scale", torch.from_numpy((one - zero).astype(np.float32)))
+            self.s1 = s1
+            if s1:
+                z1 = norm.normalize(Modality.SENTINEL1, np.zeros((1, 1, 1, 1, 2), dtype=np.float32))
+                o1 = norm.normalize(Modality.SENTINEL1, np.ones((1, 1, 1, 1, 2), dtype=np.float32))
+                self.register_buffer("offset1", torch.from_numpy(z1.astype(np.float32)))
+                self.register_buffer("scale1", torch.from_numpy((o1 - z1).astype(np.float32)))
+                self.n_band_sets1 = len(Modality.SENTINEL1.band_sets)
             self.register_buffer("dates", torch.tensor(dates or DEFAULT_DATES, dtype=torch.long))
             self.n_band_sets = len(Modality.SENTINEL2_L2A.band_sets)
             self.mask_value = float(MaskValue.ONLINE_ENCODER.value)
@@ -68,23 +80,36 @@ def build_backbone(
         def _probe_dim(self) -> int:
             with torch.no_grad():
                 size = self.patch_size * 2
-                feats = self._features(torch.zeros(1, len(S2_L2A_BANDS), self.num_frames, size, size))
+                c = len(S2_L2A_BANDS) + (2 if self.s1 else 0)
+                feats = self._features(torch.zeros(1, c, self.num_frames, size, size))
             return feats.shape[1] // self.num_frames
 
         def _features(self, x):
             if x.ndim == 4:  # (B, C, H, W) → single frame
                 x = x.unsqueeze(2)
             b, _, t, h, w = x.shape
-            img = x.permute(0, 3, 4, 2, 1) * self.scale + self.offset  # (B, H, W, T, C), normalised
+            nb = len(S2_L2A_BANDS)
+            img = x[:, :nb].permute(0, 3, 4, 2, 1) * self.scale + self.offset  # (B, H, W, T, C), normalised
+            kw = {}
+            if self.s1:
+                kw = {
+                    "sentinel1": x[:, nb : nb + 2].permute(0, 3, 4, 2, 1) * self.scale1 + self.offset1,
+                    "sentinel1_mask": torch.full(
+                        (b, h, w, t, self.n_band_sets1), self.mask_value, device=x.device
+                    ),
+                }
             sample = MaskedOlmoEarthSample(
                 sentinel2_l2a=img,
                 sentinel2_l2a_mask=torch.full(
                     (b, h, w, t, self.n_band_sets), self.mask_value, device=x.device
                 ),
                 timestamps=self.dates[:t].unsqueeze(0).expand(b, -1, -1).to(x.device),
+                **kw,
             )
             tokens = self.encoder(sample, fast_pass=True, patch_size=self.patch_size)["tokens_and_masks"]
             feats = tokens.sentinel2_l2a.mean(dim=4)  # (B, H', W', T, D): average the band-set tokens
+            if self.s1:  # average the two modalities (each first averaged over its band sets)
+                feats = (feats + tokens.sentinel1.mean(dim=4)) / 2
             return feats.permute(0, 3, 4, 1, 2).flatten(1, 2)  # (B, T·D, H', W')
 
         def forward(self, x):
