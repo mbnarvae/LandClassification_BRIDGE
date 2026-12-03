@@ -1,0 +1,57 @@
+# EXP008 — patterns in the reference products for the Andes ≥ 1500 m (CO / EC / PE): paper figures and tables.
+# Diagnostic (see experiments/LOG.md 2026-11-20): how the bases are built, where they disagree, which patterns can be
+# carried into the foundation-model / fine-tuning experiments. Not an accuracy exercise.
+#
+# Rules
+#  1. Every source is analysed on its own: no source modifies another (no ecosystem-over-land-cover overrides).
+#     National labels are grouped only with that source's own rules (EXP006 label_groups.yaml); raw labels are kept.
+#  2. Years are matched: a national map of year Y is compared with MCD12Q1 of year Y (2001–2025 available);
+#     Ecuador 2000 → MCD12Q1 2001 (earliest). Static Noah-MP products have fixed nominal years and are compared only
+#     with the closest national edition, gap stated.
+#  3. Wetlands / bofedales are analysed by polygon area (independent of the 500 m – 1 km grids), not only by points.
+# Read by scripts/exp008_reference_patterns.py. Outputs → data/processed/exp008/{tables,figures}.
+id: exp008_reference_patterns
+
+inputs:
+  points: data/processed/exp006/points_national.parquet      # GLanCE zone points with raw national labels (EXP006)
+  zone_area: data/processed/exp006/zone_1500m.tif
+  dem: data/processed/exp006/dem_0p0025.tif
+  modis_maps: data/processed/exp007/maps                     # official_<layer>_<year>.tif on the 1/240° grid
+  exp007: data/processed/exp007
+  label_groups: experiments/exp006_glance_andes/label_groups.yaml
+  nmp_static_module: ~/Documents/NoahMP_static_data/analysis/nmp_static.py
+data_root: ~/Documents/Analisis_NoahMP/Organized_Database
+
+# National sources and the MCD12Q1 year each is compared with.
+year_match:
+  ECU_lc: {2000: 2001, 2008: 2008, 2014: 2014, 2016: 2016, 2018: 2018, 2020: 2020, 2022: 2022, 2024: 2024}
+  COL_lc: {2001: 2001, 2007: 2007, 2011: 2011, 2018: 2018, 2022: 2022}   # CLC periods 2000–02, 2005–09, 2010–12
+  PER_lc: {2015: 2015}
+  eco_maate_ecosistemas: 2013          # MAATE ecosystem map base year (TODO verify)
+  eco_ideam_eco_2017: 2017
+  eco_ideam_eco_2024: 2024
+  eco_minam_eco_2018: 2018
+  eco_ideam_paramo_cover_25k: 2011     # páramo cover 1:25k, period 2010–2012
+  bofedal_inventory: 2021              # INAIGEM 2023 inventory from 2021 Sentinel-1/2 imagery
+
+# Static Noah-MP land-cover products (fixed maps). Nominal data years: USGS GLCC and UMD from AVHRR 1992–93;
+# LIS IGBP-NCEP from the early BU MODIS product (Friedl et al. 2002); WPS MODIS 20-class source year not
+# documented in the index files (TODO verify).
+noahmp_static:
+  usgs30: {legend: USGS24, nominal_year: 1993}
+  lis_umd: {legend: UMD13, nominal_year: 1993}
+  lis_igbp: {legend: IGBP20, nominal_year: 2001}
+  modis15: {legend: IGBP20, nominal_year: null}
+  modis30: {legend: IGBP20, nominal_year: null}
+
+wetlands:   # polygon layers analysed by area (each on its own)
+  PER: {path: Peru/LandCover_Ecosystems/Inventario_bofedales_2023/geodata/t_inv_bofedales_2023.gpkg, name: INAIGEM bofedales 2023, year: 2021}
+  ECU_eco: {path: Ecuador/LandCover_Ecosystems/MAATE_ecosistemas/geodata/v_ge000_ecosistema_aPolygon.shp, label: ecosistema, keep_contains: [INUNDABLE, LACUSTRE], name: MAATE wetland ecosystems, year: 2013}
+  ECU_ramsar: {path: Ecuador/LandCover_Ecosystems/MAATE_humedales_ramsar/geodata/v_hc006_humedal_ramsar_aPolygon.shp, label: nombre, name: Ramsar sites (Ecuador), year: 2018}   # sites are static; matched to the land-cover edition used
+  COL_clc: {path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2018_V2_limite_administrativo/geodata/ECOSISTEMAS_14072024.gdb, code: codigo, keep_code_prefix: ["41"], name: CLC 2018 inland wetlands (41x), year: 2018}
+  COL_paramo25k: {path: Colombia/LandCover_Ecosystems/CLC_landcover_25K_paramo_priorizados_2010_2012/geodata/CTPr_25K_2010_2012.shp, code: CODIGO, keep_code_prefix: ["41"], name: Páramo cover 1:25k wetlands (41x), year: 2011}
+  pixel_areas_ha: {modis_500m: 21.5, noahmp_1km: 100}
+
+elevation_bands_m: [1500, 2000, 2500, 3000, 3500, 4000, 4500, 7000]
+output_dir: data/processed/exp008
+paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper   # export copies figures/exp008, tables/exp008

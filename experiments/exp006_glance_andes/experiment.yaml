@@ -1,0 +1,77 @@
+# EXP006 — GLanCE training points in the Andes of Colombia, Ecuador and Peru vs national maps.
+# Questions:
+#   1. Are GLanCE points labelled "no change" actually stable in the national multi-year land-cover maps?
+#   2. How do GLanCE classes (especially Grassland / Herbaceous) relate to national land cover and ecosystems:
+#      páramo, puna, jalca, bofedal, humedal, pasture?
+# Read by scripts/exp006_glance_andes.py. Outputs → data/processed/exp006 (git-ignored).
+id: exp006_glance_andes
+
+glance: ~/Downloads/bu_glance_training_dataV1.geojson   # Stanimirova et al. 2023, Sci Data 10:879 (CC BY 4.0)
+glance_bbox: [-82.0, -19.0, -66.5, 13.5]
+countries: {COL: Colombia, ECU: Ecuador, PER: Peru}
+natural_earth: https://naciscdn.org/naturalearth/10m/cultural/ne_10m_admin_0_countries.zip
+
+zone:
+  min_elevation_m: 1500            # decided 2026-11-18: Andes + transition from (lower) cloud forest upward
+  dem_collection: cop-dem-glo-90   # Copernicus DEM GLO-90 via Microsoft Planetary Computer
+  dem_resolution_deg: 0.0025       # ≈ 275 m, for the zone mask and maps; points are sampled at 90 m
+  bands_m: [1500, 2000, 2500, 3000, 3500, 4000, 4500, 7000]
+
+data_root: ~/Documents/Analisis_NoahMP/Organized_Database
+
+# National layers. year = representative year of the edition (middle of a multi-year period).
+land_cover:
+  ECU:
+    - {year: 2000, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2000/geodata/v_ff010_cobertura_vegetal_2000_aPolygon.shp}
+    - {year: 2008, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2008/geodata/v_ff010_cobertura_vegetal_2008_aPolygon.shp}
+    - {year: 2014, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2014/geodata/v_ff010_cobertura_vegetal_2014_aPolygon.shp}
+    - {year: 2016, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2016/geodata/v_ff010_cobertura_vegetal_2016_aPolygon.shp}
+    - {year: 2018, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2018/geodata/v_ff010_cobertura_vegetal_2018_aPolygon.shp}
+    - {year: 2020, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2020/geodata/v_ff010_cobertura_vegetal_2020_aPolygon.shp}
+    - {year: 2022, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2022/geodata/v_ff010_cobertura_vegetal_2022_aPolygon.shp}
+    - {year: 2024, path: Ecuador/LandCover_Ecosystems/MAATE_cobertura_vegetal_2024/geodata/v_ff010_cobertura_vegetal_2024_aPolygon.shp}
+  COL:   # IDEAM CORINE Land Cover 1:100k; code = hierarchical CLC code
+    - {year: 2001, period: 2000-2002, path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2000_2002/geodata/cobertura_tierra2000_2002V2.shp, code: CODIGO, label: LEYENDA}
+    - {year: 2007, period: 2005-2009, path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2005_2009/geodata/cobertura_tierra2005_2009.shp, code: CODIGO, label: LEYENDA}
+    - {year: 2011, period: 2010-2012, path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2010_2012/geodata/Cobertura_tierra_2010_2012.shp, code: CODIGO, label: LEYENDA3N}
+    - {year: 2018, period: 2018, path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2018_V2_limite_administrativo/geodata/ECOSISTEMAS_14072024.gdb, code: codigo, label: leyenda}
+    - {year: 2022, period: 2022, path: Colombia/LandCover_Ecosystems/CLC_landcover_100K_2022_limite_administrativo/geodata/ECOSISTEMAS_18062025.gdb, code: codigo, label: leyenda}
+  PER:   # one edition only → used for the class comparison, not for the stability test
+    - {year: 2015, path: Peru/LandCover_Ecosystems/MINAM_cobertura_vegetal_2015/geodata/CobVeg_180615.shp, label: CobVeg2013}
+
+degraded_areas:   # Peru, MINAM, annual rasters 2014–2024; value legend (1, 2) not documented locally
+  PER: {glob: "Peru/LandCover_Ecosystems/MINAM_areas_degradadas_2014_2024/geodata/AD_{year}.tif", years: [2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024]}
+
+ecosystems:
+  ECU:
+    - {name: maate_ecosistemas, path: Ecuador/LandCover_Ecosystems/MAATE_ecosistemas/geodata/v_ge000_ecosistema_aPolygon.shp, label: ecosistema}
+  COL:
+    - {name: ideam_eco_2017, path: Colombia/LandCover_Ecosystems/Ecosistemas_100K_2017_V2.1/geodata/E_ECCMC_Ver21_100K.shp, label: ECOS_GENER, extra: [ECOS_SINTE, BIOMA_IAvH, GRAN_BIOMA, TIPO_ECOSI]}
+    - {name: ideam_eco_2024, path: Colombia/LandCover_Ecosystems/Ecosistemas_100K_2024/geodata/e_eccmc_100K_2024.shp, label: ecos_gener, extra: [ecos_sinte, bioma_IAvH, gran_bioma, tipo_ecos]}
+    - {name: ideam_paramo_cover_25k, path: Colombia/LandCover_Ecosystems/CLC_landcover_25K_paramo_priorizados_2010_2012/geodata/CTPr_25K_2010_2012.shp, label: LEYENDA, extra: [CODIGO]}
+  PER:   # national MINAM map (R.M. 440-2018) + regional maps (label field differs per region)
+    - {name: minam_eco_2018, path: Peru/LandCover_Ecosystems/MINAM_Mapa_Nacional_Ecosistemas_2018/geodata/MAPA_NACIONAL_DE_ECOSISTEMAS_20-12-2018.shp, label: ECO_DETALL}
+    - {name: per_apurimac, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Apurimac/geodata/ECOSISTEMAS_23_08_23.shp, label: ECO_DETALL}
+    - {name: per_cusco, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Cusco/geodata/ECOSISTEMAS_CUSCO.shp, label: ECOSISTEMA}
+    - {name: per_huancavelica, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Huancavelica/geodata/Ecosistemas_huancavelica.shp, label: ECO_DETALL}
+    - {name: per_huanuco, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Huanuco/geodata/Ecosistema_ZI_31-01-2025_rev.shp, label: ECOSISTEMA}
+    - {name: per_junin, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Junin/geodata/Ecosistemas_Junin.shp, label: ECOSISTEMA}
+    - {name: per_moquegua, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Moquegua/geodata/Ecosistemas_DRM_01_9_21SETF.shp, label: Unidades_E}
+    - {name: per_piura, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Piura/geodata/Ecosistemas_piura.shp, label: ECO_NACION}
+    - {name: per_puno, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Puno/geodata/Ecosistemas_puno.shp, label: ECO_DETALL}
+    - {name: per_san_martin, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_San_Martin/geodata/Ecosistemas_San_Martin.shp, label: ECOSIS_FIN}
+    - {name: per_tacna, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Tacna/geodata/EcosistemasTacna.shp, label: DENOMINACI}
+    - {name: per_ucayali, path: Peru/LandCover_Ecosystems/Ecosistemas_regional_Ucayali/geodata/Ecosistema_Ucayali.shp, label: ECO_DETALL}
+
+wetlands:
+  ECU: {ramsar: Ecuador/LandCover_Ecosystems/MAATE_humedales_ramsar/geodata/v_hc006_humedal_ramsar_aPolygon.shp,
+        soil_points: Ecuador/soil_properties/Consolidado_2025_soil_properties.csv}
+  PER: {bofedal_inventory: Peru/LandCover_Ecosystems/Inventario_bofedales_2023/geodata/t_inv_bofedales_2023.gpkg}  # INAIGEM 2023, 2nd ed.
+  soil_point_radius_m: 500     # GLanCE points within this distance of a soil point are compared with it
+  bofedal_max_distance_m: 1000 # distance to the nearest inventoried bofedal is recorded up to this value
+
+# National labels → common semantic groups (keyword rules, first match wins). Written after inspecting the labels
+# found in the zone; every label and its group is exported (label_groups.csv) for review.
+groups_file: experiments/exp006_glance_andes/label_groups.yaml
+
+output_dir: data/processed/exp006

@@ -1,0 +1,31 @@
+# Conceptual Noah-MP column figures: what páramo / humid puna and montane cloud forest look like next to the
+# Noah-MP default they are given (MODIS Grasslands / Evergreen Broadleaf Forest on STATSGO Loam).
+# Read by scripts/fig_noahmp_concepts.py. Every number drawn comes from one of the two inputs below:
+#  - defaults: NoahmpTable.TBL (MODIS + STAS sections), parsed with nmp_static.py;
+#  - ecosystems: the curated literature table (median, interquartile range and n per variable).
+# Schematic: shapes are not to scale except heights / depths / volume fractions.
+inputs:
+  literature: ~/Documents/NoahMP_static_data/analysis/literature_points.csv
+  vegetation: ~/Documents/NoahMP_static_data/analysis/site_vegetation.csv
+  nmp_static_module: ~/Documents/NoahMP_static_data/analysis/nmp_static.py
+
+noahmp:
+  soil_layers_m: [0.1, 0.3, 0.6, 1.0]   # default 4-layer column, free drainage at 2 m
+  default_soil: Loam                    # STATSGO/FAO top class at 7 of 8 páramo literature sites
+
+columns:
+  paramo:
+    title: Páramo / humid puna
+    ecosystem_class: páramo grassland/tussock
+    default_veg: Grasslands
+    exclude_units: "Polylepis|forest|Escallonia"   # woody patches inside páramo sites are not páramo
+    ymax_m: 3.0
+  cloud_forest:
+    title: Montane cloud forest
+    ecosystem_class: montane cloud forest
+    default_veg: Evergreen Broadleaf Forest
+    exclude_units: "plantation"
+    ymax_m: 32.0
+
+output_dir: data/processed/figures/noahmp_concepts
+paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper   # export → figures/concepts

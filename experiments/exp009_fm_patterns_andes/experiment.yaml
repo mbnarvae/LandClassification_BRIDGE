@@ -1,0 +1,294 @@
+# EXP009 — what do FROZEN foundation models see in the Andes, compared with (a) official national maps and
+# (b) MODIS IGBP, official MCD12Q1 and our rebuilds (EXP007 run 1, EXP007b run 2)?
+# Questions:
+#   1. Is the unsupervised structure of each encoder closer to the national ecosystem / land-cover maps or to IGBP?
+#   2. Where official MCD12Q1 and the rebuild disagree (grassland ↔ savanna, forest ↔ non-forest, other), do the
+#      encoder's groups side with the official class or with the rebuilt class? (lean index, see `analysis`)
+# Diagnostic: patterns, not accuracy. No training of any kind (frozen encoders, k-means).
+# Read by scripts/exp009_fm_patterns.py. Mac: sites, refs, fine_refs (national shapefiles, MODIS maps); Colab
+# (colab/exp009_fm_patterns.ipynb): imagery, embeddings, analysis. Outputs → data/processed/exp009 (git-ignored).
+id: exp009_fm_patterns_andes
+data_root: ~/Documents/Analisis_NoahMP/Organized_Database
+output_dir: data/processed/exp009
+year: 2020          # both MODIS rebuilds exist, WorldCover 2020, HLS with Landsat 8 + Sentinel-2
+
+# ---- Period (decided 2026-11-29) ---------------------------------------------------------------------------------
+# Frozen features describe the imagery year; a reference is compared only if the year it represents is close
+# enough (user: no 2008 map against 2026 imagery). Gap allowed by kind: land cover / use changes fast, ecosystem
+# maps describe slower units, field observations describe one date. Rows outside their gap are left out of that
+# comparison (counted as n_out_of_period). A reference far from the base year can get its own imagery period
+# (`--year`, outputs suffixed _y<year>; e.g. the 2025 soil survey).
+period:
+  max_gap_years: {land_cover: 3, ecosystem: 5, field: 1}
+  sources:                                    # year each source represents, per country where it differs
+    land_cover: {kind: land_cover, year: {ECU: 2020, COL: 2018, PER: 2015}}   # = references.national.compare_edition
+    ecosystem: {kind: ecosystem, year: {ECU: 2013, COL: 2024, PER: 2018}}     # MAATE 2013, IDEAM 2024, MINAM 2018
+    col_paramo_25k: {kind: land_cover, year: 2011}       # IDEAM páramo cover 1:25k 2010–2012
+    bofedal_inventory: {kind: ecosystem, year: 2021}     # INAIGEM 2023 edition, Sentinel-1/2 imagery of 2021
+    worldcover: {kind: land_cover, year: 2020}
+    igbp: {kind: land_cover, year: 2020}
+  targets:                                     # reference column → source ("composite": source that decided)
+    grp_lc: land_cover
+    grp_eco: ecosystem
+    eco_label: ecosystem
+    wet_flag: ecosystem
+    grp_nat: composite
+    worldcover: worldcover
+    igbp_official: igbp
+    igbp_run1: igbp
+    igbp_run2: igbp
+    igbp_run2p: igbp
+
+# ---- Sites ------------------------------------------------------------------------------------------------------
+# Two test sites (EXP003 rectangles) + five west–east transects across the ≥ 1500 m zone. Transects are 448 px
+# (2 tiles of 224 px, 13.44 km) tall, centred on `lat`; `lon` = west and east ends (zone edges at that latitude,
+# from the EXP007 grid). Latitudes chosen from the official-vs-rebuild disagreement profile (2020, run 2 priors):
+#   5.0° N  Colombia, Cordilleras Central + Oriental: grassland↔savanna 0.45, forest↔non-forest 0.32
+#   1.5° S  Ecuador, Chimborazo – Sangay: grassland↔savanna 0.40, other 0.11 (glaciers)
+#   6.5° S  northern Peru, jalca (Cajamarca – Amazonas): grassland↔savanna 0.29
+#  11.5° S  central Peru, puna (Junín): 87 % same class (contrast: where the two maps agree)
+#  15.5° S  southern Peru, puna / bofedales / glaciers (Arequipa – Puno): other 0.19, no savanna disagreement
+# Each site uses its own UTM zone (from its centre); grids are aligned to 480 m so the HLS (30 m), Sentinel-2
+# (10 m) and patch (480 m) grids nest exactly.
+sites:
+  - {id: ec_antisana, kind: site, bbox: [-78.784, -0.759, -77.809, -0.039]}
+  - {id: ec_zhurucay, kind: site, bbox: [-79.357, -3.426, -78.684, -2.963]}
+  - {id: col_5n, kind: transect, lat: 5.0, lon: [-76.30, -72.80]}
+  - {id: ecu_1s5, kind: transect, lat: -1.5, lon: [-79.30, -78.10]}
+  - {id: per_6s5, kind: transect, lat: -6.5, lon: [-79.45, -75.95]}
+  - {id: per_11s5, kind: transect, lat: -11.5, lon: [-76.95, -73.50]}
+  - {id: per_15s5, kind: transect, lat: -15.5, lon: [-74.50, -69.30]}
+transect_height_px: 448
+patch_px: 16          # 16 × 30 m = 480 m, one feature per patch (EXP004 protocol)
+min_elevation_m: 1500
+dem: data/processed/exp006/dem_0p0025.tif
+
+# ---- Imagery (STAC, built on Colab; no Earth Engine, decided 2026-11-28) -------------------------------------
+# Seasonal medians computed block by block: for each block of the site grid only the granules whose footprint
+# intersects it are read (window reads of the cloud-optimised GeoTIFFs), clouds masked, per-pixel median.
+# Blocks without zone patches (HLS) / high-Andes patches (Sentinel-2) are skipped; resumable (<file>.done).
+imagery: {fill: -9999, block_px: 1024}
+hls:   # NASA CMR (LP DAAC), Earthdata token (Colab secret EARTHDATA_TOKEN, or EARTHDATA_USERNAME / _PASSWORD)
+  stac_collections: {L30: HLSL30_2.0, S30: HLSS30_2.0}
+  bands: [BLUE, GREEN, RED, NIR_NARROW, SWIR_1, SWIR_2]
+  fmask_bad_bits: [1, 2, 3]            # cloud, adjacent to cloud/shadow, shadow (= bridge_lc.data.composites)
+  max_scene_cloud_pct: 80              # as EXP003
+  seasons: {dry: ["06-01", "09-30"], wet: ["12-01", "03-31"]}   # wet: Dec (year − 1) → Mar (year)
+  resolution_m: 30
+# Sentinel-2 L2A for OlmoEarth (12 bands at 10 m, OlmoEarth band order), Microsoft Planetary Computer (no account).
+# Whole zone, like HLS (~18 GB uncompressed in total; Drive has ~2 TB), one file per site.
+s2:
+  stac_collection: sentinel-2-l2a
+  bands: [B02, B03, B04, B08, B05, B06, B07, B8A, B11, B12, B01, B09]   # = OlmoEarth S2_L2A_BANDS order
+  scl_keep: [2, 4, 5, 6, 7, 11]   # dark / topographic shadow, vegetation, bare, water, unclassified, snow;
+                                  # drops saturated (1), cloud shadow (3), clouds (8, 9), cirrus (10)
+  max_scene_cloud_pct: 80
+  max_scenes_per_block: 20        # least cloudy scenes per season and block (keeps reads bounded)
+  resolution_m: 10
+  sites: all
+
+# ---- References on the 480 m patch grid (patch centres) --------------------------------------------------------
+references:
+  modis:   # 1/240° grids from EXP007 / EXP007b; sampled at the patch centre (pixel ≈ patch: 463 vs 480 m)
+    igbp_official: data/processed/exp007/maps/official_LC_Type1_{year}.tif
+    igbp_run1: data/processed/exp007/maps/exp007_LC_Type1_{year}.tif
+    igbp_run2: data/processed/exp007b/maps/exp007b_noprior_LC_Type1_{year}.tif
+    igbp_run2p: data/processed/exp007b/maps/exp007b_priors_LC_Type1_{year}.tif
+  disagreement:   # official vs each rebuild, types as in the EXP007 map figures
+    run1: [igbp_official, igbp_run1]
+    run2p: [igbp_official, igbp_run2p]
+  worldcover:   # ESA WorldCover 2020 (v100), Planetary Computer, read at 10 m on each site grid
+    stac_collection: esa-worldcover
+    datetime: "2020-01-01/2020-12-31"
+    resolution_m: 10
+    snow_class: 70
+    tree_class: 10
+  national:   # EXP006 sources, grouping rules and precedence (label_groups.yaml), at the patch centre
+    exp006_config: experiments/exp006_glance_andes/experiment.yaml
+    compare_edition: {ECU: 2020, COL: 2018, PER: 2015}   # land-cover edition closest to 2020 per country
+
+# ---- Encoders ---------------------------------------------------------------------------------------------------
+# env: which Python environment runs the model (Colab: one virtualenv each, see the notebook).
+models:
+  main:   # .venv / Colab main env, terratorch 1.2.11, HLS input
+    - prithvi_eo2_300_tl
+    - prithvi_eo2_600_tl
+    - terramind_v1_small
+    - terramind_v1_base
+    - dofa_base
+    - dofa_large
+    - satlas_swin_b_landsat      # reference encoder: own pretraining scaling differs (HLS statistics used)
+    # ssl4eol_resnet50 dropped 2026-11-29: not instantiable on Colab (terratorch 1.2.11 / torchgeo 0.8.1) and
+    # not a priority for the user; it ran on the Mac and can be added back here
+  thor:   # .venv-thor, terratorch 1.2.5 + thor_terratorch_ext, HLS input, THOR pretraining statistics
+    - thor_v1_base
+  olmoearth:   # .venv-olmoearth, olmoearth-pretrain 0.1.2, Sentinel-2 L2A input
+    - olmoearth_v1_2_base
+olmoearth:
+  olmoearth_v1_2_base: {model_id: OlmoEarth-v1_2-Base, patch_size: 8, out_patch: 48}
+  # v1.3 Base is downloaded but does not load with olmoearth-pretrain 0.1.2 (newest on PyPI, 2026-11-28)
+  dates: [[15, 6, 2020], [15, 0, 2020]]   # (day, month 0–11, year): mid dry season, mid wet season
+embedding:
+  tile: 224          # HLS encoders (OlmoEarth: 192 px at 10 m = 4 × 4 patches)
+  tile_olmoearth: 192
+  # overlapping tiles, outputs at the tile edges dropped (decided 2026-11-29): abutting tiles left seams where
+  # features jump 1.1–1.2× (480 m) and 1.5–1.9× (120 m) more than inside a tile (Prithvi-300M, TerraMind-S)
+  margin_tokens: 3        # HLS encoders: 14-token tiles → central 8 × 8 kept (≈ 3× the tiles)
+  margin_olmoearth: 1     # OlmoEarth 480 m: 4 outputs per 192-px tile → central 2 × 2 kept
+  batch_size: 8
+  amp: false
+
+# ---- Analysis ---------------------------------------------------------------------------------------------------
+analysis:
+  min_valid_frac: 0.8      # patch ≥ 80 % cloud-free in both seasons
+  pca_dims: 64             # per model and layer, fitted on all sites together
+  k: [16, 32, 64]          # k-means on all sites together → clusters mean the same thing in every transect
+  seed: 42
+  references: [grp_nat, grp_eco, grp_lc, worldcover, igbp_official, igbp_run1, igbp_run2, igbp_run2p]
+  # Lean index on disagreement patches (official ≠ rebuild). Each cluster's meaning is learned ONLY from patches
+  # where the two IGBP maps agree, as lift = P(class | cluster) / P(class) (+1 smoothing), so common classes do
+  # not win by prevalence. A disagreement patch in cluster c scores log2 lift(official class) − log2
+  # lift(rebuilt class); lean = mean, by disagreement type (+ official, − rebuild).
+  # Built-in limit (seen in the 2026-11-28 test): a class the rebuild hardly maps (savanna) has almost no
+  # agreement patches, so its pairs cannot be scored; they are reported as n_disagree − n_scored, not guessed.
+  lean_pairs: [run1, run2p]
+  min_agree_patches: 20         # clusters with fewer agreement patches give no score
+  min_class_agree_patches: 50   # classes with fewer agreement patches (all clusters) are not scored
+
+# ---- 120 m stage: high Andes, sub-classes (decided 2026-11-28) --------------------------------------------------
+# Goal: patterns finer than the 480 m patch inside páramo / puna (e.g. bofedal, wet / flooded páramo, shrub páramo
+# with Chuquiraga) to decide later which sub-classes the final legend should carry. No classes are imposed here:
+# fine clusters are profiled against every reference and the user decides.
+# Every encoder is used only at a resolution its input supports (decided 2026-11-29):
+#   HLS encoders (30 m input, 16-px tokens) stay at their native 480 m. The EXP005 sliding window that gave them
+#   120 m cells is NOT used: each 120 m feature still describes a 480 m window, and stitching the windows made
+#   patterns of the method, not of the landscape (TerraMind atlas = checkerboard of tile seams, even with
+#   overlapping tiles: feature steps across seams 1.5× those inside tiles). Their sub-classes are analysed at
+#   480 m (`deep.subclass`).
+#   OlmoEarth: native 10 m Sentinel-2 input, patch size 4 → 40 m tokens; a 120 m cell is the mean of 3 × 3 real
+#   tokens (aggregation of finer information, not interpolation), on the same cells as the references.
+fine:
+  min_elevation_m: 3000    # segments = runs of patch columns holding patches ≥ this elevation
+  margin_patches: 2        # added on each side of a segment
+  cell_min_elevation_m: 2800   # cells kept for references / atlas: páramo, puna and their lower edge
+  merge_gap_patches: 14    # segments closer than this (6.7 km) are merged
+  stride: 4                # px between cells: 4 × 30 m = 120 m (16 encoder passes per tile)
+  margin_tokens: 3         # as embedding.margin_tokens; every kept token has ≥ 3 patches (1.4 km) of context
+  pca_dims: 64
+  min_valid_frac: 0.8
+  olmoearth: {patch_size: 4, out_patch: 12, tile: 96, margin: 2}   # 40 m tokens; 12 px at 10 m = 120 m cell;
+                                                                    # 8 cells per tile → central 4 × 4 kept
+  models:                  # encoders whose native tokens are finer than 120 m (see above)
+    main: []               # HLS encoders: 480 m only (the sliding-window code stays for EXP005)
+    thor: []
+    olmoearth: [olmoearth_v1_2_base]
+  worldcover_classes: {10: tree, 20: shrub, 30: grass, 40: crop, 50: built, 60: bare, 70: snow, 80: water,
+                       90: herb_wetland, 95: mangrove, 100: moss_lichen}
+atlas:
+  k_fine: 100              # fine clusters per encoder; the Ward tree gives every coarser level from the same run
+  n_init: 3
+  iters: 100
+  seed: 42
+  levels: [8, 16, 32]      # tree cuts reported next to the fine clusters
+  # páramo / puna / wetland cells: which fine clusters split them, and which are enriched in wetland references
+  high_andean_groups: [paramo, puna, wetland]
+  wetland_refs: [bofedal_inv, wet_flag, wc_herb_wetland]   # enrichment = share in cluster / share in all cells
+
+# ---- Local points (decided 2026-11-29) ---------------------------------------------------------------------------
+# Field / interpreted points placed on their 480 m patch and 120 m cell (Mac `points` step → points.parquet, packed).
+points:
+  soil:   # soil hydrophysics survey 2025, ACH Antisana / Atacazo / Alto Pita (source and terms: TODO, see
+          # docs/data/data_sources.md), path under data_root
+    path: Ecuador/soil_properties/Consolidado_2025_soil_properties.csv
+    id: Puntos
+    group_by: ACH                  # catchment: points are held out one catchment at a time
+    depth: "0-20"                  # one sample per point (the other depths exist at 24 points only)
+    year: 2025                     # survey year: compared with 2025 imagery (period rule, kind field)
+    label: Cobertura
+    classes:                       # field cover → probe class (3 classes, enough points each)
+      Humedal: wetland
+      Humedal Restauraciòn pasiva: wetland
+      Humedal en restauración pasiva: wetland
+      Pajonal conservado: pajonal
+      Pajonal: pajonal
+      Pajonal praderizado: pajonal_intervened
+      Pquemado: pajonal_intervened
+      Prado: pasture_crop
+      Pastos: pasture_crop
+      Arado: pasture_crop
+    properties: {ksat_cm_h: Ksat__cm_h, wcs_cc_cc: WCS__cc_cc, bulk_density_g_cc: DA__g_cc_,
+                 organic_matter_pct: MO____, porosity_pct: Poros_%}
+    log_properties: [ksat_cm_h]
+  glance:  # GLanCE training points (EXP006 extraction, Stanimirova et al. 2023), interpreted at 30 m
+    path: data/processed/exp006/points_national.parquet
+    years: [2015, 2022]            # points kept if their segment overlaps these years; the analysis then uses
+                                   # only segments that contain the imagery year (period rule)
+
+# ---- Deeper frozen analysis (`deep` step) ------------------------------------------------------------------------
+# Spatial validation only: 10 km blocks inside each site (patch level), whole catchments (soil points).
+# Known artefact (2026-11-29 test, Prithvi-300M): a glacier inside a tile shifts every token of that tile
+# (global attention), so clusters show tile-sized squares around glaciers; do not read them as landscape units.
+# Adjudication and lean are read against the spectral baseline: the agreement set itself tilts them.
+deep:
+  block_m: 10000
+  n_folds: 5
+  seed: 42
+  min_class_n: 30
+  max_train: 40000
+  pca_dims: 64
+  C: 1.0
+  # what a linear read-out of the frozen features recovers (480 m, zone patches valid for every encoder)
+  probe_targets: [grp_eco, grp_lc, eco_label, worldcover, glance_l1, igbp_official, igbp_run2p]
+  # baselines: what altitude alone, and plain spectra, already explain
+  baselines: {elevation: [elev, lat], spectral: spectral, spectral_elevation: [spectral, elev, lat]}
+  adjudicate_pairs: [run1, run2p]     # official vs rebuild, decided by a probe trained on agreement patches
+  min_adjudicate_class_n: 50
+  boundary_refs: [grp_eco, grp_lc, igbp_official, igbp_run2p]
+  # sub-classes inside each high-Andean class (national group and raw national label), at both native scales:
+  # 480 m (every encoder: do different encoders find the same split?) and 120 m (OlmoEarth vs spectral)
+  subclass:
+    by: [grp_nat, eco_label]
+    groups: [paramo, puna, wetland]
+    min_cells: 2000                  # 120 m cells
+    min_patches: 300                 # 480 m patches
+    k: [2, 3, 4, 5, 6]               # chosen per class by silhouette (on a sample)
+    silhouette_sample: 5000
+    sample: 30000                    # cells per class used to fit k-means (all cells are assigned)
+  soil:
+    knn: 5                           # points are few: k-nearest neighbours as well as the linear probe
+    C: 0.1
+
+# ---- Figures (`fig` step) ----------------------------------------------------------------------------------------
+figures:
+  models: [prithvi_eo2_600_tl, terramind_v1_base, olmoearth_v1_2_base]   # cluster maps shown (if present)
+  k: 16                            # 480 m clusters shown
+  fine_level: 16                   # 120 m: Ward-tree level of the atlas shown
+  fine_segments: {ec_antisana: 0, per_15s5: 1, col_5n: 1}                 # 120 m map panels
+  dpi: 150
+  palette:                          # national groups (grp_*) and IGBP: same colour = same meaning in every panel
+    forest: "#1b7837"
+    dry_forest: "#a6761d"
+    secondary: "#66a61e"
+    plantation: "#7fbc41"
+    high_andean_forest: "#00441b"
+    shrubland: "#b8a038"
+    paramo: "#8e7cc3"
+    puna: "#d4a5c9"
+    wetland: "#1f78b4"
+    herbaceous_other: "#c7e9c0"
+    pasture: "#f1d97a"
+    agriculture: "#fdae61"
+    deforested_amazon: "#d6604d"
+    urban: "#e31a1c"
+    bare: "#bdbdbd"
+    snow_ice: "#e0f3f8"
+    water: "#2c7fb8"
+  worldcover_palette: {tree: "#006400", shrub: "#ffbb22", grass: "#ffff4c", crop: "#f096ff", built: "#fa0000",
+                       bare: "#b4b4b4", snow: "#f0f0f0", water: "#0064c8", herb_wetland: "#0096a0",
+                       mangrove: "#00cf75", moss_lichen: "#fae6a0"}   # ESA WorldCover legend
+  igbp_names: {1: ENF, 2: EBF, 3: DNF, 4: DBF, 5: mixed forest, 6: closed shrub, 7: open shrub,
+               8: woody savanna, 9: savanna, 10: grassland, 11: wetland, 12: cropland, 13: urban,
+               14: crop/natural mosaic, 15: snow/ice, 16: barren, 17: water}
+  igbp_palette: {1: "#05450a", 2: "#086a10", 3: "#54a708", 4: "#78d203", 5: "#009900", 6: "#c6b044",
+                 7: "#dcd159", 8: "#dade48", 9: "#fbff13", 10: "#b6ff05", 11: "#27ff87", 12: "#c24f44",
+                 13: "#a5a5a5", 14: "#ff6d4c", 15: "#69fff8", 16: "#f9ffa4", 17: "#1c0dff"}

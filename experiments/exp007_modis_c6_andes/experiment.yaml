@@ -1,0 +1,153 @@
+# EXP007 — rebuild the MODIS Collection 6 land-cover algorithm (MCD12Q1) for the Andes of CO / EC / PE (≥ 1500 m)
+# and compare the result with the official product.
+# Source of the method: Sulla-Menashe, Gray, Abercrombie & Friedl (2019), Remote Sensing of Environment 222:183–194,
+# and its Supplementary Material (Tables S1–S9; ~/Downloads/1-s2.0-S0034425718305686-mmc1.pdf).
+# Everything that is NOT as in the paper is listed under `deviations` — keep that list complete.
+# Checked 2026-11-24: MOD12 ATBD Version 5.0 (Strahler et al., 1 May 1999; lpdaac.usgs.gov/documents/437) is the
+# PRE-LAUNCH design (1 km, 12 × 32-day composites, decision trees / neural nets, quarterly product, no priors,
+# no HMM, no LCCS layers). It does not specify any C6 step, so no deviation is resolved by it. Used only for the
+# IGBP class definitions (its Table 1): tree cover 10–30 % savanna, 30–60 % woody savanna, > 60 % forest, all
+# with trees > 2 m; grassland tree + shrub < 10 %; woody cover < 2 m is shrubland (closed > 60 %, open 10–60 %).
+id: exp007_modis_c6_andes
+
+zone: {from: exp006, raster: data/processed/exp006/zone_1500m.tif, min_elevation_m: 1500}
+years: [2016, 2017, 2018, 2019, 2020]      # HMM needs a time series; GLanCE segments mostly end ≤ 2020
+earth_engine: {project: "651027740214"}    # Earth Engine cloud project (number), verified 2026-11-19
+
+# ---- Step 1: NBAR features (paper §2.1, Table S5) -------------------------------------------------------------
+nbar:
+  collection: MODIS/061/MCD43A4            # daily NBAR, 500 m (C6.1 in Earth Engine; paper used C6)
+  quality: MODIS/061/MCD43A2
+  step_days: 5                             # sampled every 5 days, then penalised smoothing spline, gap-filled
+  bands:  {B1: red, B2: nir, B3: blue, B4: green, B5: swir1, B6: swir2, B7: swir3}
+  feature_bands: [B1, B2, B4, B5, B6, B7]  # blue excluded (paper §2.1)
+  indices:                                 # Table S5
+    EVI2: "(B2 - B1) / (B2 + 2.4 * B1 + 1)"
+    NDSI: "(B4 - B6) / (B4 + B6)"
+    NDWI: "(B2 - B5) / (B2 + B5)"
+    NDII1: "(B2 - B6) / (B2 + B6)"
+    NDII2: "(B2 - B7) / (B2 + B7)"
+  percentiles: [10, 33, 50, 67, 90]        # + standard deviation → 11 × 6 = 66 features
+  snow_count: true                         # number of snow-flagged days → feature 67
+  snow_free_min: 10                        # percentiles from snow-free values if > 10 of them, else all values
+  whittaker_lambda: 1.0                    # smoothing strength, chosen 2026-11-20: lowest RMSE on hidden EVI2 values
+                                           # (2,000 STEP sites, 2018; 0.0081 at λ=0.5–1 vs 0.0117 at λ=200)
+  snow_ndsi: 0.4                           # snow flag on the smoothed data (paper: threshold not given)
+  qa_max: 1                                # mandatory QA 0 (full inversion) and 1 (magnitude inversion) kept
+  training_years_mean: 3                   # training: mean of the current and two preceding years (paper §2.2)
+
+# ---- Step 2: Random forests per node of the hierarchy (paper Fig. 2) -----------------------------------------
+hierarchy:   # node: classes it separates; each node trained only on sites that carry its attribute
+  land_type:      [barren, snow_ice, water, vegetated]
+  canopy_ground:  [tree_dense, tree_open, tree_sparse, groundcover_dense, groundcover_sparse]
+  ground_dense:   [shrub_dense, shrub_grass_mix, grass_dense]
+  ground_sparse:  [sparse_shrub, sparse_grass]
+  leaf_phenology: [ENF, EBF, DNF, DBF, broadleaf_needleleaf_mix, broadleaf_evergreen_deciduous_mix]
+  hydrology_woody: [dryland_woody, wetland_woody]
+  hydrology_herb:  [dryland_herbaceous, wetland_herbaceous]
+  land_use_tree_sparse_open: [natural_open_forest, forest_cropland_mosaic]
+  land_use_grass: [natural_herbaceous, natural_herbaceous_cropland_mosaic, croplands]
+  urban:          [not_urban, urban]
+random_forest: {n_estimators: 500, implementation: sklearn}   # paper: R randomForest (Liaw & Wiener 2002)
+
+# Training sites: GLanCE (Stanimirova et al. 2023) rows with Dataset_Code 1 (STEP), worldwide, as in the paper.
+# GLanCE stores STEP sites with GLanCE labels, so each hierarchy attribute is translated from GLanCE fields:
+training:
+  source: ~/Downloads/bu_glance_training_dataV1.parquet
+  dataset_codes: [1]                      # STEP only (700 = MODIS_algo kept for a sensitivity run)
+  exclude_change: true                    # site-years flagged as change are excluded (paper §2.2)
+  translation:   # GLanCE → hierarchy attribute (null = site not used for that node)
+    land_type: {L1: {1: water, 2: snow_ice, 4: barren, 3: vegetated, 5: vegetated, 6: vegetated, 7: vegetated}}
+    canopy_ground: {trees_by_Veg_Density: {3: tree_dense, 2: tree_open, 1: tree_sparse},
+                    shrub_or_herbaceous: groundcover_dense_unless_Veg_Density_1}
+    leaf_phenology: {L2: {8: evergreen, 7: deciduous, 9: mixed}, Leaf_Type: {1: broadleaf, 2: needleleaf, 3: mixed}}
+    hydrology: {Veg_Modifier_contains: Wetland}
+    land_use:  {L2_12_or_Veg_Modifier_Cropland: croplands}
+    urban:     {L1: {3: urban}}
+
+# ---- Step 3: priors (paper §2.3) ------------------------------------------------------------------------------
+priors:
+  land_type: {source: official MCD12Q1 frequencies in moving windows + MOD44W, note: "paper used C5 MCD12Q1"}
+  canopy_ground: {source: MOD44B VCF multi-year mean, years: [2000, 2010], note: "paper: C5 VCF 2000–2010 mean; here C6.1. P(class | tree-cover bin, non-vegetated bin) estimated from the STEP training labels (mapping not given in the paper); partly circular where training density came from VCF"}
+  leaf_phenology: {source: RF on MCD12Q1 pixels with WorldClim predictors}
+  wetland_annual: {source: class frequencies in 12 km × 12 km windows}
+  croplands: {source: not available in Earth Engine catalogue (Ramankutty et al. 2008); see deviations}
+  urban: {source: not available as in the paper (Mertes et al. 2015); see deviations}
+  minimum_probability: 0.05               # Fig. S3 caption
+
+# ---- Step 4: HMM stabilisation (Abercrombie & Friedl 2016) + LCCS → IGBP --------------------------------------
+hmm: {method: forward-backward on annual posteriors, per hierarchy node, stay_probability: 0.95, min_valid_dates: 5}  # value not given in the paper
+crosswalk: bridge_lc.data.modis_lc.lccs_to_igbp   # read from MCD12Q1 2018 (47/47 combinations, 100 % of pixels);
+                                                  # legends: Tables S1–S4
+
+# ---- Comparison ------------------------------------------------------------------------------------------------
+compare:
+  official: MODIS/061/MCD12Q1             # LC_Type1 (IGBP), LC_Prop1–3 (LCCS)
+  references: [GLanCE points (EXP006), national maps (EXP006 groups)]
+  benchmarks: "Tables S6–S9: official 2007 confusion matrices (global)"
+
+deviations:   # differences from the paper; extend as they appear
+  - "Training labels: GLanCE translation of STEP sites, not the STEP database attributes."
+  - "Training/prediction years 2016–2020 with C6.1 inputs (paper: C6, 2001–2016)."
+  - "C5 MCD12Q1 / MCD12Y3 (internal) priors replaced by C6.1 products; this makes priors partly circular for the
+     comparison with the official product — also run without priors."
+  - "Crop intensity (Ramankutty 2008), crop type (Leff 2004) and the Mertes 2015 urban layer: no direct Earth Engine
+     equivalents; priors for croplands / urban to be decided."
+  - "LCCS → IGBP rules: not printed in the paper; read from the official product (reproduce 100 % of 2018 zone pixels)."
+  - "Random forest: scikit-learn instead of R randomForest."
+  - "Smoothing: Whittaker smoother (λ = 1) after linear gap fill instead of the paper's penalised smoothing spline."
+  - "Snow flag: NDSI > 0.4 on the smoothed series (threshold not given in the paper)."
+  - "Grid: EPSG:4326 at 1/240° via Earth Engine resampling instead of the native MODIS sinusoidal grid."
+  - "HMM: fixed transition matrix (stay probability 0.95, uniform otherwise) over 2016–2020 only."
+  - "Ground-cover density for herbaceous / shrub sites and missing tree density from MOD44B VCF at the site (GLanCE has none)."
+  - "Mosaic classes barely exist in GLanCE (21 forest/cropland, 101 herbaceous/cropland site-years): IGBP 14 under-predicted."
+  - "Hard decisions per node after the HMM (argmax), then LCCS → IGBP; no priors in this first run."
+  - "Years with < 5 clear NBAR dates get an uninformative HMM emission; pixels without clear data in any year
+     stay unclassified (paper gap-fills with multi-year splines). 2018: all official-EBF pixels mapped
+     barren / urban by the first run had 0 clear dates."
+  - "Shrub sites without Veg_Density default to shrub_grass_mix; tundra flag (snow ≥ 8 months) never fires
+     (official LCCS3 tundra 3.9 % of the zone; no effect on IGBP)."
+  - "No urban prior (paper: C5 2001 urban mask + annual urban classification): rebuilt urban 3 % vs 0.6 %."
+  - "Cross-validation is global (10° blocks over worldwide STEP sites); no Andes-only accuracy estimate."
+  # Audit 2026-11-24 (paper §2.1–2.4 re-read line by line):
+  - "Priors: only the canopy / ground-cover prior (VCF) is implemented (--run vcf). The paper's other priors are
+     missing in every run: land type (moving-window class frequencies of the previous collection + MOD44W),
+     leaf type / phenology (RF on WorldClim), annual / perennial and wetlands (12 km windows), cropland
+     intensity, urban (Mertes 2015). C5 MCD12Q1 / MOD44B are no longer in Earth Engine."
+  - "Snow / ice: 27 STEP site-years in the GLanCE translation (spatial-CV recall 2 / 27) and no land-type prior.
+     Against WorldCover 2020 (1513 km² ≥ 1500 m) the rebuild maps 416 km² (recall 28 %) and the official 652 km²
+     (44 %); both put the missed glacier pixels in barren (step `glaciers`)."
+  - "HMM run over 2016–2020 (5 years) instead of 2001–current; the official labels come from an 18–20 year chain."
+  - "Training rows: features averaged over the current + 2 preceding years (one row per site-year). The paper
+     ('three annual mean values for each of 67 metrics') can also be read as three rows per site-year — ambiguous."
+  - "Smoothing per calendar year (73 dates) with linear gap fill; the paper smooths the 5-day series with penalised
+     splines and gap-fills across years."
+
+# Map figures (scripts/fig_exp007_maps.py): official MCD12Q1 vs the three rebuilt runs, IGBP LC_Type1.
+map_figures:
+  year: 2018
+  maps_dir: data/processed/exp007/maps
+  output_dir: data/processed/exp007/figures
+  runs:                                    # map file prefix → panel title
+    exp007: "Rebuild: no prior"
+    exp007vcf: "Rebuild: VCF prior"
+    exp007vcftrees: "Rebuild: VCF tree labels"
+  diff_run: exp007                         # rebuild compared with the official map in the last zone panel
+  zone_downsample: 4                       # majority of 4×4 pixels for the full-zone panels (display only)
+  dem: data/processed/exp006/dem_0p0025.tif
+  contours_m: [3000, 3500, 4000]
+  countries: ~/Documents/NoahMP_static_data/analysis/ne_10m_countries.geojson
+  sites:                                   # rectangles from EXP003 (Organized_Database/Ecuador/rectangles_landuse)
+    antisana: {name: Antisana, bbox: [-78.784, -0.759, -77.809, -0.039]}
+    zhurucay: {name: Zhurucay, bbox: [-79.357, -3.426, -78.684, -2.963]}
+  paper_repo: ~/Documents/GitHub/BRIDGE_LandClassification_paper
+
+# Snow / ice check (step `glaciers`): independent, year-matched reference. GLIMS (GLIMS/20230607) outlines in
+# the zone date mostly 1998–2009, too old for 2016–2020 maps; ESA WorldCover class 70 (snow and ice) is used instead.
+glaciers:
+  worldcover: {2020: ESA/WorldCover/v100}   # v100 = 2020 imagery
+  map_year: {2020: 2020}                     # MCD12Q1 / rebuild year compared with each WorldCover edition
+  snow_class: 70
+  glacier_pct: 50                            # pixels ≥ 50 % snow / ice in WorldCover count as glacier pixels
+  min_elevation_m: 4300                      # tiles below this never queried (no glaciers)
+  dem: data/processed/exp006/dem_0p0025.tif

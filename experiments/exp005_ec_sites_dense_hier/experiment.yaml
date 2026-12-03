@@ -1,0 +1,58 @@
+# EXP005 — can FROZEN foundation models detect páramo, flooded páramo (bofedal-like) and wetlands by themselves?
+# Same sites, imagery and encoders as EXP004; no training of any kind. What changes:
+#   features   sliding-window tokens every 4 px (120 m) instead of one per 16-px patch (480 m); each feature
+#              still describes a 480 m window, now centred on its own cell → small wetlands are not diluted by
+#              patch borders. 16 encoder passes per image: this is the GPU step (Colab / server).
+#   grouping   k-means into 64 small clusters, then a Ward tree over them → every level L = 2 … 64 from one run.
+#   scoring    per target ecosystem: the best SINGLE group at each level (F1 vs MAATE / soil points), compared
+#              with the spectral baseline and with the trivial "everything is the target" F1.
+# Read by scripts/exp005_dense_hier_smoke.py.
+id: exp005_ec_sites_dense_hier
+base: experiments/exp003_ec_sites_smoke/experiment.yaml
+
+inputs_dir: data/processed/exp003      # EXP003 site folders (hls_2023.tif, references.gpkg)
+output_dir: data/processed/exp005
+
+models:
+  - prithvi_eo2_300_tl
+  - prithvi_eo2_600_tl
+  - terramind_v1_small
+  - terramind_v1_base
+  - dofa_base
+  - dofa_large
+
+dense:
+  stride: 4            # px between features (4 → 120 m); 16 = one pass, same grid spacing as EXP004
+  tile: 224
+  pca_dims: 64         # per model and layer, fitted on the plain 16-px tokens of both sites
+  batch_size: 16       # tiles per forward pass; lower if the GPU runs out of memory
+  amp: true            # float16 autocast, CUDA only (ignored on MPS / CPU)
+  min_valid_frac: 0.8  # window must be ≥ 80 % cloud-free in both seasons
+
+grouping:
+  k_fine: 64
+  n_init: 3
+  iters: 100
+  seed: 42
+
+# Targets. ref: ecosystem (MAATE ecosystems), land_cover (MAATE 2022, level 2) or soil_points (Antisana).
+# A cell is positive if ≥ 50 % of its 120 m footprint is the target, negative if it has reference but 0 % target.
+# Soil points: negatives are all other covers, or only the covers listed in `negatives`. summary.csv also gives
+# the area share of the best group: a wetland detector should be a small group, not half the landscape.
+targets:
+  paramo_grassland: {ref: ecosystem, names: ["HERBAZAL DEL PARAMO"]}
+  flooded_paramo: {ref: ecosystem, names: ["HERBAZAL INUNDABLE DEL PARAMO"]}          # MAATE class closest to bofedales
+  wet_paramo: {ref: ecosystem, contains: ["HUMEDO", "INUNDABLE"]}                      # humid, ultra-humid, flooded páramo
+  paramo_land_cover: {ref: land_cover, names: ["PARAMO"]}
+  wetland_soil_points: {ref: soil_points, contains: ["HUMEDAL"]}                     # vs pajonal, prado, pastos, arado…
+  wetland_vs_pajonal: {ref: soil_points, contains: ["HUMEDAL"], negatives: ["PAJONAL"]}  # within-páramo contrast
+  glacier: {ref: land_cover, names: ["GLACIAR"]}                                       # control: should be easy
+  water: {ref: land_cover, names: ["CUERPO DE AGUA NATURAL", "CUERPO DE AGUA ARTIFICIAL"]}  # control
+# "Detected" at a level = one group alone reaches F1 ≥ detect_f1 AND beats the trivial F1 (every scored cell
+# called target) by ≥ detect_margin. Without the margin, a class covering most of the area (páramo grassland:
+# trivial F1 ≈ 0.7) would count as detected by any coarse split.
+detect_f1: 0.5
+detect_margin: 0.1
+# Second view: best F1 among "specific" groups only (≤ this share of all cells). Evidence that an encoder has a
+# wetland group needs a small group, not a two-way split of the landscape.
+specific_max_share: 0.10
