@@ -902,6 +902,12 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
         path.unlink(missing_ok=True)
         legacy.unlink()
     bdir = blocks_dir(path)
+    if path.exists() and bdir.exists() and verify_image(path):
+        # assembled and verified, but the block folder was not fully removed (Drive mount: rmtree can fail
+        # half-way with FileNotFoundError, 2026-12-02): the image is done, only the leftovers go
+        shutil.rmtree(bdir, ignore_errors=True)
+        print(f"    {path.name}: already assembled, leftover block folder removed", flush=True)
+        return
     bdir.mkdir(parents=True, exist_ok=True)
     bp = cfg["imagery"]["block_px"]
     tiles = GeoboxTiles(box, (bp, bp))
@@ -993,7 +999,9 @@ def composite(cfg: dict, source: str, g: dict, box, path: Path, keep_block=None)
     if not verify_image(path):
         path.unlink()
         sys.exit(f"{path} is corrupt after copying to its place; blocks kept in {bdir}, run again")
-    shutil.rmtree(bdir)
+    shutil.rmtree(bdir, ignore_errors=True)  # Drive mount: files can vanish under rmtree; image verified
+    if bdir.exists():
+        print(f"    {bdir.name}: not fully removed (Drive); the next run cleans it up", flush=True)
     print(f"    {path.name} assembled ({path.stat().st_size / 1e6:.0f} MB)", flush=True)
 
 
@@ -1538,6 +1546,7 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                 H, W = x.shape[1:]
                 x = x.reshape(T, C, H, W).transpose(1, 0, 2, 3)  # (C, T, H, W)
                 valid = (x != fill).all(axis=(0, 1))  # optical only: radar gaps (layover, shadow) are filled
+                parts = [x]  # raw; standardised tile by tile in embed_raster (RAM)
                 if src.endswith("+s1"):
                     factor = (
                         cfg["hls"]["resolution_m"] // cfg["s1"]["resolution_m"]
@@ -1547,10 +1556,11 @@ def step_embed(cfg: dict, models: list[str], only=None, batch_size=None, amp=Non
                     xs = read_s1(cfg, s1p, factor, T)
                     if xs.shape[2:] != (H, W):
                         sys.exit(f"{s1p.name}: grid {xs.shape[2:]} does not match {ipath.name} {(H, W)}")
-                    x = np.concatenate([x.astype("float32"), xs])
-                x = model.standardise(x, fill)
-                fts, vf, nt = embed_raster(model, x, valid, tile, bs, patch, amp=amp, margin=mg)
-                del x
+                    parts.append(xs)
+                fts, vf, nt = embed_raster(
+                    model, parts, valid, tile, bs, patch, amp=amp, margin=mg, prep=model.prepare(parts, fill)
+                )
+                del x, parts
                 h, w = H // patch, W // patch
                 for ly, v in fts.items():
                     if ly not in feats:

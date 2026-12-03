@@ -17,6 +17,8 @@ Requires the ``fm`` extra (torch, terratorch). Verified with terratorch 1.2.11.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 from bridge_lc.models.prithvi import HLS_BANDS, PRITHVI_V2_MEAN, PRITHVI_V2_STD
@@ -173,6 +175,10 @@ class PatchEmbedder:
         m, s = self.mean[:, None, None, None], self.std[:, None, None, None]
         return ((np.where(x == fill, m, x) - m) / s).astype("float32")
 
+    def prepare(self, parts: list[np.ndarray], fill: float):
+        """Per-tile version of ``standardise`` for ``embed_raster`` (elementwise: same result)."""
+        return lambda t: self.standardise(t, fill)
+
     def __call__(self, xb, amp: bool = False) -> dict:
         import torch
 
@@ -254,6 +260,24 @@ class OlmoEarthEmbedder:
                     x[c, t][bad] = np.median(good) if good.size else 0.0
         return x
 
+    @staticmethod
+    def prepare(parts: list[np.ndarray], fill: float):
+        """Per-tile version of ``standardise`` for ``embed_raster``: medians from the whole image, as
+        in ``standardise``, but no float copy of the image is made (Sentinel-2 at 10 m: ~8 GB per site)."""
+        med = []
+        for x in parts:
+            for c in range(x.shape[0]):
+                for t in range(x.shape[1]):
+                    good = x[c, t][x[c, t] != fill]
+                    med.append(float(np.median(good)) if good.size else 0.0)
+        C = sum(x.shape[0] for x in parts)
+        med = np.array(med, "float32").reshape(C, parts[0].shape[1], 1, 1)
+
+        def f(t: np.ndarray) -> np.ndarray:
+            return np.where(t == fill, med, t).astype("float32")
+
+        return f
+
     def __call__(self, xb, amp: bool = False) -> dict:
         import torch
         import torch.nn.functional as F
@@ -277,9 +301,13 @@ def embed_raster(
     patch: int,
     amp=False,
     margin: int = 0,
+    prep=None,
 ):
     """Standardised ``(C, T, H, W)`` image → ``{layer: (gh, gw, D) f16}``, valid share per patch, tiles.
 
+    ``x`` may also be raw: a list of ``(C_i, T, H, W)`` arrays (e.g. Sentinel-2 int16 + Sentinel-1 dB) with
+    ``prep`` = ``model.prepare(parts, fill)``; tiles are then cut, joined and standardised one at a time, so
+    the whole image never exists as float32 (10 m sites did not fit in Colab's RAM, 2026-12-02).
     The image is padded to whole tiles (zeros = band mean after standardisation, as in EXP003/EXP004);
     ``patch`` = image pixels per output feature (16 for HLS encoders, 48 for OlmoEarth at 10 m).
     ``margin`` (outputs): tiles overlap and only their central ``tile/patch − 2·margin`` outputs are kept, so
@@ -287,7 +315,9 @@ def embed_raster(
     """
     import torch
 
-    C, T, H, W = x.shape
+    parts = list(x) if isinstance(x, (list, tuple)) else [x]
+    C = sum(p.shape[0] for p in parts)
+    T, H, W = parts[0].shape[1:]
     g = tile // patch
     keep = g - 2 * margin
     if keep < 1:
@@ -296,17 +326,29 @@ def embed_raster(
     nty, ntx = -(-H // step), -(-W // step)
     gh, gw = nty * keep, ntx * keep
     m = margin * patch
-    Hp, Wp = (nty - 1) * step + tile, (ntx - 1) * step + tile
-    x = np.pad(x, ((0, 0), (0, 0), (m, Hp - H - m), (m, Wp - W - m)))
+
+    def cut(a: int, b: int) -> np.ndarray:
+        """Tile (a, b) of the image padded by ``m`` at top / left and with zeros beyond its end."""
+        y0, x0 = a * step - m, b * step - m
+        out = np.zeros((C, T, tile, tile), "float32")
+        ya, yb, xa, xb = max(y0, 0), min(y0 + tile, H), max(x0, 0), min(x0 + tile, W)
+        if ya < yb and xa < xb:
+            t = np.concatenate([p[:, :, ya:yb, xa:xb] for p in parts]).astype("float32")
+            out[:, :, ya - y0 : yb - y0, xa - x0 : xb - x0] = prep(t) if prep else t
+        return out
+
     valid = np.pad(valid, ((0, gh * patch - H), (0, gw * patch - W)))
     tiles = [(a, b) for a in range(nty) for b in range(ntx)]
     dev = getattr(model, "device", "cpu")
     feats: dict = {}
-    for s in range(0, len(tiles), batch_size):
+    nb = -(-len(tiles) // batch_size)
+    every = max(1, nb // 10) if nb >= 50 else 0  # long runs (OlmoEarth at 10 m) report progress
+    t0 = time.time()
+    for i, s in enumerate(range(0, len(tiles), batch_size)):
+        if every and i and i % every == 0:
+            print(f"    {s}/{len(tiles)} tiles, {time.time() - t0:.0f} s", flush=True)
         batch = tiles[s : s + batch_size]
-        xb = torch.from_numpy(
-            np.stack([x[:, :, a * step : a * step + tile, b * step : b * step + tile] for a, b in batch])
-        )
+        xb = torch.from_numpy(np.stack([cut(a, b) for a, b in batch]))
         for ly, f in model(xb.to(dev), amp=amp).items():
             f = f.cpu().numpy().astype("float16")
             if ly not in feats:
