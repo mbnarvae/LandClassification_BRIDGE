@@ -1619,6 +1619,7 @@ def feature_table(cfg: dict, d, year=None) -> dict[str, tuple[np.ndarray, np.nda
     out = {}
     names = [m for v in cfg["models"].values() for m in v]
     for name in names:
+        print(f"  loading {name}", flush=True)
         per_layer, ok = {}, np.zeros(len(d), bool)
         found = False
         for sid, idx in d.groupby("site").indices.items():
@@ -1645,6 +1646,7 @@ def feature_table(cfg: dict, d, year=None) -> dict[str, tuple[np.ndarray, np.nda
         for sid, idx in d.groupby("site").indices.items():
             p = site_in(cfg, sid) / f"s1_{year or cfg['year']}.tif"
             if p.exists():
+                print(f"  radar baseline: {sid}", flush=True)
                 R[idx] = radar_features(cfg, p, d.r.to_numpy()[idx], d.c.to_numpy()[idx])
         if np.isfinite(R).any():
             out["radar"] = (np.nan_to_num(R), np.isfinite(R).all(1))
@@ -1652,20 +1654,31 @@ def feature_table(cfg: dict, d, year=None) -> dict[str, tuple[np.ndarray, np.nda
 
 
 def radar_features(cfg: dict, path: Path, rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
-    """Patch means of the Sentinel-1 composite (linear power, back to dB) at 480 m patches → (n, 2·T)."""
+    """Patch means of the Sentinel-1 composite (linear power, back to dB) at 480 m patches → (n, 2·T).
+
+    Read in windows of ``step`` × ``step`` patches, only where requested patches are: a whole 10 m site as
+    float32 (plus the copies nanmean makes) is several GB for the long transects and stalled Colab."""
     import rasterio
+    from rasterio.windows import Window
 
     fill = cfg["imagery"]["fill"]
     P = cfg["patch_px"] * cfg["hls"]["resolution_m"] // cfg["s1"]["resolution_m"]
+    step = 32  # patches per window side (32 × 48 px at 10 m ≈ 1536 px)
     with rasterio.open(path) as f:
-        a = f.read().astype("float32")
-    a[a == fill] = np.nan
-    lin = 10 ** (a / 1000)  # dB × 100 → linear power
-    C, H, W = lin.shape
-    gh, gw = H // P, W // P
-    with np.errstate(all="ignore"):
-        m = 10 * np.log10(np.nanmean(lin[:, : gh * P, : gw * P].reshape(C, gh, P, gw, P), axis=(2, 4)))
-    return m[:, rows, cols].T
+        C, gh, gw = f.count, f.height // P, f.width // P
+        out = np.full((len(rows), C), np.nan, "float32")
+        wr, wc = rows // step, cols // step
+        for br, bc in sorted(set(zip(wr.tolist(), wc.tolist(), strict=True))):
+            sel = np.where((wr == br) & (wc == bc))[0]
+            r0, c0 = br * step, bc * step
+            nr, nc = min(step, gh - r0), min(step, gw - c0)
+            a = f.read(window=Window(c0 * P, r0 * P, nc * P, nr * P)).astype("float32")
+            a[a == fill] = np.nan
+            lin = 10 ** (a / 1000)  # dB × 100 → linear power
+            with np.errstate(all="ignore"):
+                m = 10 * np.log10(np.nanmean(lin.reshape(C, nr, P, nc, P), axis=(2, 4)))
+            out[sel] = m[:, rows[sel] - r0, cols[sel] - c0].T
+    return out
 
 
 def lean_scores(clusters, off, reb, dtype, agree_min: int, class_min: int):
